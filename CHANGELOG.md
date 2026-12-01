@@ -12,6 +12,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-01
+
+### Added
+
+- Added `klient.duckdb` (`DuckDbCli`) for running ad-hoc DuckDB SQL analytics
+  over exported Kubernetes snapshots (JSON, NDJSON, CSV, Parquet) and typed
+  resource slices via the `duckdb` CLI subprocess, without linking `libduckdb`.
+- Supports `query`, `queryFile`, `queryJson`, `queryK8sListJson`,
+  `queryResources`, and `exportJsonToParquet` with private `0700`/`0600`
+  scratch workspaces and `table`, `json`, `csv`, `markdown`, and `jsonl`
+  output formats.
+- Added `test-duckdb` unit test suite.
+
 ## [0.9.2] - 2026-11-25
 
 ### Security

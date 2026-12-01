@@ -327,19 +327,23 @@ pub const ContainerMetrics = metrics.ContainerMetrics;
 pub const auth = @import("k8s/auth.zig");
 pub const AccessReview = auth.AccessReview;
 
+// DuckDB CLI analytics over exported K8s snapshots and typed resource slices
+pub const duckdb = @import("k8s/duckdb.zig");
+pub const DuckDbCli = duckdb.DuckDbCli;
+
 // Version information
 /// Library version. MUST be kept in step with `.version` in build.zig.zon --
 /// there is no compile-time link between the two, and this copy had drifted three
 /// releases behind (it still read 0.1.0-alpha at 0.4.0).
 pub const version = .{
     .major = 0,
-    .minor = 9,
-    .patch = 2,
+    .minor = 10,
+    .patch = 0,
     .pre_release = @as(?[]const u8, null),
 };
 
 pub fn versionString() []const u8 {
-    return "0.9.2";
+    return "0.10.0";
 }
 
 test {
