@@ -12,6 +12,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-08
+
+### Added
+
+- Typed Kubernetes Protobuf serialization: `protobuf.encode`, `encodeJson`,
+  `encodeUnknown`, `decodeUnknown`, `decodeUnknownOwned`, `decodeListOwned`,
+  `parseTime`, and `ResourceClient(T).*Protobuf` CRUD methods (`getProtobuf`,
+  `listProtobuf`, `createProtobuf`, `updateProtobuf`, plus `WithOptions` / `All`
+  variants) across all 47 generated Kubernetes resource types.
+- Full mTLS client-certificate authentication, `server_name` SNI override, and
+  `insecure_skip_verify` for `K8sClient` (`https://`, buffered CRUD, Protobuf,
+  `streamGet`, `Watcher`) and `WebSocketClient.initWithTls` (`wss://`) when
+  built with `-Dh2=true`, backed by the pinned static `libcurl + mbedTLS`
+  stack (`curl_transport`) while keeping the default `zig build` free of C
+  dependencies.
+- `KUBERNETES_EXEC_INFO` JSON payload passing for `ExecCredential` plugins,
+  plus `kubeconfig` support for `exec.env`, `user.tokenFile`, and colon-delimited
+  `KUBECONFIG` path lists (`loadFromPaths`).
+- `build.zig` `module()` and `moduleWithOptions()` helpers for downstream Zig
+  package consumers.
+
+### Security
+
+- Cross-origin `https://` redirects in `curl_transport` strip bearer headers,
+  client certificates, `server_name`, and `insecure_skip_verify`, enforcing
+  strict system-CA verification on third-party origins.
+- Validated redirect `Location` URLs and rejected userinfo authority segments
+  in `sameOrigin`.
+- `DuckDbCli` passes SQL via `-f` inside `0700`/`0600` scratch files rather than
+  `argv` (`ps`-visible), serializes `queryResources` temp-dir naming, and fixes
+  a double-free when subprocesses exit via signal.
+
+### Fixed
+
+- Reassembled fragmented RFC 6455 WebSocket channel messages and bounded
+  consecutive control frames in `WebSocketConnection.receive`.
+- Heap-allocated `K8sClient` decompression buffers off the caller thread stack,
+  added `Status` Protobuf error decoding for `error_sink`, fixed `kubectl proxy`
+  fallback port (`8001`) and single-attempt probe config, stripped PEM/base64
+  whitespace in `tls.decodeBase64Cert`, and added `ExecConfig.deinit`.
+
 ## [0.10.0] - 2026-12-01
 
 ### Added
