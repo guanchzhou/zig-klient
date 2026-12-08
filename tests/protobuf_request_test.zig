@@ -198,14 +198,13 @@ test "Pods typed Protobuf CRUD round-trips over loopback HTTP" {
         .server = &net_server,
         .io = io,
     };
+    var joined = false;
     const server_thread = try std.Thread.spawn(.{}, LoopbackCtx.run, .{&ctx});
-    defer {
-        if (ctx.requests_handled.load(.acquire) < 4) {
-            ctx.stop.store(true, .release);
-            if (connect_addr.connect(io, .{ .mode = .stream })) |wake| wake.close(io) else |_| {}
-        }
+    defer if (!joined) {
+        ctx.stop.store(true, .release);
+        if (connect_addr.connect(io, .{ .mode = .stream })) |wake| wake.close(io) else |_| {}
         server_thread.join();
-    }
+    };
 
     const server_url = try std.fmt.allocPrint(testing.allocator, "http://127.0.0.1:{d}", .{port});
     defer testing.allocator.free(server_url);
@@ -264,6 +263,9 @@ test "Pods typed Protobuf CRUD round-trips over loopback HTTP" {
     try testing.expectEqualStrings("PodList", list.value.kind);
     try testing.expectEqualStrings("Pod", list.value.items[0].kind.?);
     try testing.expectEqualStrings("web-7d9f8c6b5-x2k4p", list.value.items[0].metadata.name);
+
+    server_thread.join();
+    joined = true;
 
     if (ctx.server_err) |err| return err;
     try testing.expectEqual(@as(usize, 4), ctx.requests_handled.load(.acquire));

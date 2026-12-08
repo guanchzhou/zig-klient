@@ -4,19 +4,19 @@
   "serialNumber": "urn:uuid:51edf7d2-cbaf-4573-a25b-2462a33f7716",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-11-25T00:00:00Z",
+    "timestamp": "2026-12-08T00:00:00Z",
     "tools": [
       {
         "vendor": "zig-klient",
         "name": "hand-authored-from-build.zig.zon",
-        "version": "0.10.0"
+        "version": "0.11.0"
       }
     ],
     "component": {
       "type": "library",
-      "bom-ref": "pkg:generic/zig-klient@0.10.0",
+      "bom-ref": "pkg:generic/zig-klient@0.11.0",
       "name": "zig-klient",
-      "version": "0.10.0",
+      "version": "0.11.0",
       "description": "Kubernetes client library for Zig (73 resource types, through K8s 1.37)",
       "licenses": [
         {
@@ -64,7 +64,7 @@
       "name": "curl",
       "version": "8.23.0",
       "scope": "optional",
-      "description": "libcurl HTTP client, built from source for the HTTP/2 list client (static, linked only with -Dh2=true)",
+      "description": "libcurl HTTP/HTTPS/WebSocket client, built from source for mTLS and the HTTP/2 list client (static, linked only with -Dh2=true)",
       "licenses": [
         {
           "license": {
@@ -199,7 +199,7 @@
   ],
   "dependencies": [
     {
-      "ref": "pkg:generic/zig-klient@0.10.0",
+      "ref": "pkg:generic/zig-klient@0.11.0",
       "dependsOn": [
         "pkg:generic/yaml@0.6.0",
         "pkg:generic/curl@8.23.0"
