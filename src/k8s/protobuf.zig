@@ -15,6 +15,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const schema = @import("protobuf_schema.zig");
+const types = @import("types.zig");
 /// Upstream message tables; `generated.roots` pairs each supported zig-klient
 /// type name with its message.
 pub const generated = @import("protobuf_generated.zig");
@@ -23,7 +24,7 @@ pub const magic = "k8s\x00";
 pub const content_type = "application/vnd.kubernetes.protobuf";
 pub const default_max_object_size: usize = 4 << 20;
 
-/// Whether `decode` and `ListDecoder` can produce `T`.
+/// Whether `decode`, `encode`, and `ListDecoder` support `T`.
 pub fn supports(comptime T: type) bool {
     return schema.lookup(T) != null;
 }
@@ -31,10 +32,28 @@ pub fn supports(comptime T: type) bool {
 /// Whether a `Content-Type` header value names the Kubernetes Protobuf
 /// encoding, ignoring parameters and case.
 pub fn isContentType(value: []const u8) bool {
-    const end = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
+    const end = std.mem.findScalar(u8, value, ';') orelse value.len;
     const media_type = std.mem.trim(u8, value[0..end], " \t");
     return std.ascii.eqlIgnoreCase(media_type, content_type);
 }
+
+pub fn Parsed(comptime T: type) type {
+    return struct {
+        arena: *std.heap.ArenaAllocator,
+        value: T,
+
+        pub fn deinit(self: @This()) void {
+            const allocator = self.arena.child_allocator;
+            self.arena.deinit();
+            allocator.destroy(self.arena);
+        }
+    };
+}
+
+pub const TypeMeta = struct {
+    api_version: ?[]const u8 = null,
+    kind: ?[]const u8 = null,
+};
 
 pub const Error = error{
     /// The body does not start with `k8s\x00`.
@@ -53,8 +72,14 @@ pub const Error = error{
     MissingRaw,
     /// The envelope names a content encoding (none is defined upstream).
     UnsupportedContentEncoding,
-    /// A timestamp before 1970 or past year 9999.
+    /// A timestamp could not be formatted or parsed as RFC 3339.
     InvalidTime,
+    /// A base64-encoded bytes field is not valid standard base64.
+    InvalidBase64,
+    /// A dynamic `std.json.Value` field did not match its expected Protobuf shape.
+    InvalidJsonField,
+    /// The target type has no Protobuf schema.
+    UnsupportedType,
     /// One item, or the list metadata, is larger than `max_object_size`.
     ObjectTooLarge,
     /// Nested messages exceeded the maximum recursion depth.
@@ -293,6 +318,7 @@ pub fn decodeFields(
                         try decodeFields(T, inner, arena, try wire.lenPrefixed(), out, seen, depth + 1);
                     },
                     else => {
+                        const field_idx = comptime fieldIndex(T, field.name);
                         if (comptime isRepeated(T, field)) {
                             const F = @FieldType(T, field.name);
                             const Elem = @typeInfo(Unwrapped(F)).pointer.child;
@@ -305,9 +331,9 @@ pub fn decodeFields(
                             items[filled[i]] = (try decodeValue(Elem, element, arena, &wire, t.wire, depth)) orelse zeroOf(Elem);
                             filled[i] += 1;
                         } else {
-                            try decodeInto(T, field, arena, &wire, t.wire, out, depth);
+                            try decodeInto(T, field, arena, &wire, t.wire, out, seen.isSet(field_idx), depth);
                         }
-                        seen.set(comptime fieldIndex(T, field.name));
+                        seen.set(field_idx);
                     },
                 }
                 continue :fields;
@@ -324,13 +350,14 @@ fn decodeInto(
     wire: *Wire,
     wire_type: WireType,
     out: *T,
+    is_seen: bool,
     depth: usize,
 ) Error!void {
     const F = @FieldType(T, field.name);
     const optional = @typeInfo(F) == .optional;
     const V = Unwrapped(F);
     if (comptime field.kind == .json and (field.kind.json.map or field.kind.json.repeated)) {
-        const current: ?std.json.Value = @field(out, field.name);
+        const current: ?std.json.Value = if (is_seen) @field(out, field.name) else null;
         @field(out, field.name) = try collectJson(current, field.kind.json, arena, wire, wire_type, depth);
     } else if (try decodeValue(V, field, arena, wire, wire_type, depth)) |value| {
         @field(out, field.name) = value;
@@ -453,27 +480,130 @@ fn decodeTime(arena: Allocator, bytes: []const u8, micro: bool) Error!?[]const u
     return try formatTime(arena, seconds, nanos, micro);
 }
 
+const min_unix_seconds: i64 = -62167219200; // 0000-01-01T00:00:00Z
 const max_unix_seconds: i64 = 253402300799; // 9999-12-31T23:59:59Z
 
 pub fn formatTime(arena: Allocator, seconds: i64, nanos: i32, micro: bool) Error![]const u8 {
-    if (seconds < 0 or seconds > max_unix_seconds or nanos < 0 or nanos >= std.time.ns_per_s)
+    if (seconds < min_unix_seconds or seconds > max_unix_seconds or nanos < 0 or nanos >= std.time.ns_per_s)
         return error.InvalidTime;
-    const epoch: std.time.epoch.EpochSeconds = .{ .secs = @intCast(seconds) };
-    const year_day = epoch.getEpochDay().calculateYearDay();
-    const month_day = year_day.calculateMonthDay();
-    const day_seconds = epoch.getDaySeconds();
+    const days = @divFloor(seconds, 86400);
+    const day_secs: u64 = @intCast(@mod(seconds, 86400));
+    const civil = civilFromDays(days);
     const date = .{
-        year_day.year,
-        month_day.month.numeric(),
-        @as(u8, month_day.day_index) + 1,
-        day_seconds.getHoursIntoDay(),
-        day_seconds.getMinutesIntoHour(),
-        day_seconds.getSecondsIntoMinute(),
+        civil.year,
+        civil.month,
+        civil.day,
+        @as(u8, @intCast(day_secs / 3600)),
+        @as(u8, @intCast((day_secs % 3600) / 60)),
+        @as(u8, @intCast(day_secs % 60)),
     };
     if (micro) {
         return std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>6}Z", date ++ .{@as(u32, @intCast(@divTrunc(nanos, 1000)))});
     }
     return std.fmt.allocPrint(arena, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", date);
+}
+
+pub fn parseTime(text: []const u8) Error!struct { seconds: i64, nanos: i32 } {
+    if (text.len < 20) return error.InvalidTime;
+    if (text[4] != '-' or text[7] != '-' or (text[10] != 'T' and text[10] != 't') or text[13] != ':' or text[16] != ':')
+        return error.InvalidTime;
+
+    const year = try parseDigits(i32, text[0..4]);
+    const month = try parseDigits(u8, text[5..7]);
+    const day = try parseDigits(u8, text[8..10]);
+    const hour = try parseDigits(u8, text[11..13]);
+    const minute = try parseDigits(u8, text[14..16]);
+    const second_raw = try parseDigits(u8, text[17..19]);
+
+    if (month < 1 or month > 12) return error.InvalidTime;
+    if (day < 1 or day > daysInMonth(year, month)) return error.InvalidTime;
+    if (hour > 23 or minute > 59 or second_raw > 60) return error.InvalidTime;
+    const second: u8 = if (second_raw == 60) 59 else second_raw;
+
+    var pos: usize = 19;
+    var nanos: i32 = 0;
+    if (pos < text.len and text[pos] == '.') {
+        pos += 1;
+        const frac_start = pos;
+        while (pos < text.len and text[pos] >= '0' and text[pos] <= '9') : (pos += 1) {}
+        const frac = text[frac_start..pos];
+        if (frac.len == 0 or frac.len > 9) return error.InvalidTime;
+        var ns: i32 = 0;
+        for (frac) |c| ns = ns * 10 + @as(i32, c - '0');
+        for (frac.len..9) |_| ns *= 10;
+        nanos = ns;
+    }
+
+    const tz = text[pos..];
+    var offset_secs: i64 = 0;
+    if (tz.len == 1 and (tz[0] == 'Z' or tz[0] == 'z')) {
+        offset_secs = 0;
+    } else if (tz.len == 6 and (tz[0] == '+' or tz[0] == '-') and tz[3] == ':') {
+        const off_h = try parseDigits(u8, tz[1..3]);
+        const off_m = try parseDigits(u8, tz[4..6]);
+        if (off_h > 23 or off_m > 59) return error.InvalidTime;
+        const mag: i64 = @as(i64, off_h) * 3600 + @as(i64, off_m) * 60;
+        offset_secs = if (tz[0] == '+') mag else -mag;
+    } else {
+        return error.InvalidTime;
+    }
+
+    const days = daysFromCivil(year, month, day);
+    const day_secs: i64 = @as(i64, hour) * 3600 + @as(i64, minute) * 60 + @as(i64, second);
+    const seconds = days * 86400 + day_secs - offset_secs;
+    if (seconds < min_unix_seconds or seconds > max_unix_seconds) return error.InvalidTime;
+    return .{ .seconds = seconds, .nanos = nanos };
+}
+
+fn parseDigits(comptime T: type, slice: []const u8) Error!T {
+    if (slice.len == 0) return error.InvalidTime;
+    var acc: T = 0;
+    for (slice) |c| {
+        if (c < '0' or c > '9') return error.InvalidTime;
+        acc = acc * 10 + @as(T, @intCast(c - '0'));
+    }
+    return acc;
+}
+
+fn daysInMonth(year: i32, month: u8) u8 {
+    return switch (month) {
+        1, 3, 5, 7, 8, 10, 12 => 31,
+        4, 6, 9, 11 => 30,
+        2 => if ((@mod(year, 4) == 0 and @mod(year, 100) != 0) or @mod(year, 400) == 0) 29 else 28,
+        else => 0,
+    };
+}
+
+/// Howard Hinnant's `civil_from_days` (days since 1970-01-01 -> proleptic Gregorian date).
+fn civilFromDays(z_in: i64) struct { year: u16, month: u8, day: u8 } {
+    const z = z_in + 719468;
+    const era = @divFloor(z, 146097);
+    const doe: u64 = @intCast(z - era * 146097);
+    const yoe: u64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const y: i64 = @as(i64, @intCast(yoe)) + era * 400;
+    const doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const mp: u64 = (5 * doy + 2) / 153;
+    const d: u8 = @intCast(doy - (153 * mp + 2) / 5 + 1);
+    const m: u8 = @intCast(if (mp < 10) mp + 3 else mp - 9);
+    const year: i64 = y + @intFromBool(m <= 2);
+    return .{
+        .year = @intCast(year),
+        .month = m,
+        .day = d,
+    };
+}
+
+/// Howard Hinnant's `days_from_civil` (proleptic Gregorian date -> days since 1970-01-01).
+fn daysFromCivil(year_in: i32, month: u8, day: u8) i64 {
+    const y: i64 = @as(i64, year_in) - @intFromBool(month <= 2);
+    const era = @divFloor(y, 400);
+    const yoe: u64 = @intCast(y - era * 400);
+    const m: u64 = month;
+    const d: u64 = day;
+    const mp: u64 = if (m > 2) m - 3 else m + 9;
+    const doy: u64 = (153 * mp + 2) / 5 + d - 1;
+    const doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + @as(i64, @intCast(doe)) - 719468;
 }
 
 // ---------------------------------------------------------------------------
@@ -733,6 +863,680 @@ fn assertString(comptime V: type, comptime field: Field) void {
     if (V != []const u8) @compileError(field.name ++ ": this kind needs a []const u8 field");
 }
 
+fn hasZeroDefault(comptime T: type, comptime name: []const u8) bool {
+    const idx = fieldIndex(T, name);
+    const F = @FieldType(T, name);
+    const default = @typeInfo(T).@"struct".field_attrs[idx].defaultValue(F) orelse return false;
+    if (F == []const u8) return default.len == 0;
+    if (F == std.json.Value) return switch (default) {
+        .null => true,
+        else => false,
+    };
+    return switch (@typeInfo(F)) {
+        .optional => default == null,
+        .bool => !default,
+        .int => default == 0,
+        .pointer => |p| p.size == .slice and default.len == 0,
+        else => false,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Wire writers and message encoding
+
+pub fn appendVarint(out: *std.ArrayList(u8), gpa: Allocator, value: u64) Error!void {
+    var v = value;
+    while (v >= 0x80) {
+        try out.append(gpa, @as(u8, @intCast((v & 0x7f) | 0x80)));
+        v >>= 7;
+    }
+    try out.append(gpa, @as(u8, @intCast(v)));
+}
+
+pub fn appendTag(out: *std.ArrayList(u8), gpa: Allocator, number: u32, wire: WireType) Error!void {
+    const key: u64 = (@as(u64, number) << 3) | @backingInt(wire);
+    try appendVarint(out, gpa, key);
+}
+
+pub fn appendBytesField(out: *std.ArrayList(u8), gpa: Allocator, number: u32, bytes: []const u8) Error!void {
+    try appendTag(out, gpa, number, .len);
+    try appendVarint(out, gpa, bytes.len);
+    try out.appendSlice(gpa, bytes);
+}
+
+fn appendFixed64Field(out: *std.ArrayList(u8), gpa: Allocator, number: u32, bits: u64) Error!void {
+    try appendTag(out, gpa, number, .fixed64);
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, bits, .little);
+    try out.appendSlice(gpa, &buf);
+}
+
+fn decodeBase64(gpa: Allocator, text: []const u8) Error![]u8 {
+    const decoder = std.base64.standard.Decoder;
+    const n = decoder.calcSizeForSlice(text) catch return error.InvalidBase64;
+    const buf = try gpa.alloc(u8, n);
+    errdefer gpa.free(buf);
+    decoder.decode(buf, text) catch return error.InvalidBase64;
+    return buf;
+}
+
+/// Encodes `value` into Protobuf message bytes (without the `runtime.Unknown` envelope).
+/// Caller owns the returned slice.
+pub fn encode(comptime T: type, gpa: Allocator, value: T) Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try encodeFields(T, schema.of(T), &out, gpa, value, 0);
+    return out.toOwnedSlice(gpa);
+}
+
+fn encodeFields(
+    comptime T: type,
+    comptime fields: []const Field,
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    value: T,
+    depth: usize,
+) Error!void {
+    if (depth >= max_recursion_depth) return error.RecursionLimitExceeded;
+
+    inline for (fields) |field| {
+        switch (field.kind) {
+            .embedded => |inner| {
+                var sub: std.ArrayList(u8) = .empty;
+                defer sub.deinit(gpa);
+                try encodeFields(T, inner, &sub, gpa, value, depth + 1);
+                if (sub.items.len > 0) {
+                    try appendBytesField(out, gpa, field.number, sub.items);
+                }
+            },
+            else => {
+                try encodeStructField(T, field, out, gpa, value, depth);
+            },
+        }
+    }
+}
+
+fn encodeStructField(
+    comptime T: type,
+    comptime field: Field,
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    parent: T,
+    depth: usize,
+) Error!void {
+    const F = @FieldType(T, field.name);
+    const is_optional = comptime (@typeInfo(F) == .optional);
+    const V = Unwrapped(F);
+    const raw_field_val = @field(parent, field.name);
+    const val: V = if (comptime is_optional) (raw_field_val orelse return) else raw_field_val;
+
+    if (comptime isRepeated(T, field)) {
+        const Elem = @typeInfo(V).pointer.child;
+        if (comptime field.kind == .json) {
+            const mf = field.kind.json;
+            for (val) |elem| {
+                if (elem == .null) {
+                    if (mf.type == .time or mf.type == .micro_time or mf.type == .raw_json) {
+                        try appendBytesField(out, gpa, field.number, &.{});
+                    }
+                } else {
+                    try encodeJsonScalar(out, gpa, mf, field.number, false, elem, depth);
+                }
+            }
+            return;
+        }
+        const element_field = comptime blk: {
+            var ef = field;
+            ef.omit_zero = false;
+            break :blk ef;
+        };
+        for (val) |elem| {
+            try encodeTypedValue(Elem, element_field, true, false, out, gpa, elem, depth);
+        }
+        return;
+    }
+
+    const has_zero_default = comptime hasZeroDefault(T, field.name);
+    try encodeTypedValue(V, field, is_optional, has_zero_default, out, gpa, val, depth);
+}
+
+fn encodeTypedValue(
+    comptime V: type,
+    comptime field: Field,
+    comptime is_optional: bool,
+    comptime has_zero_default: bool,
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    val: V,
+    depth: usize,
+) Error!void {
+    switch (field.kind) {
+        .time, .micro_time => {
+            comptime assertString(V, field);
+            if (!is_optional and val.len == 0) {
+                if (field.omit_zero and has_zero_default) return;
+                try appendBytesField(out, gpa, field.number, &.{});
+                return;
+            }
+            try encodeTimeField(out, gpa, field.number, val);
+            return;
+        },
+        .quantity => {
+            comptime assertString(V, field);
+            if (!is_optional and val.len == 0 and field.omit_zero and has_zero_default) return;
+            try encodeQuantityField(out, gpa, field.number, val);
+            return;
+        },
+        .base64 => {
+            comptime assertString(V, field);
+            const decoded = try decodeBase64(gpa, val);
+            defer gpa.free(decoded);
+            if (decoded.len == 0 and field.omit_zero and (is_optional or has_zero_default)) {
+                if (!is_optional) return;
+            }
+            try appendBytesField(out, gpa, field.number, decoded);
+            return;
+        },
+        .json => |message_field| {
+            if (V != std.json.Value) @compileError(field.name ++ ": .json needs a std.json.Value field");
+            if (val == .null) {
+                if (!is_optional and !has_zero_default) {
+                    try appendBytesField(out, gpa, field.number, &.{});
+                }
+                return;
+            }
+            try encodeJsonField(out, gpa, message_field, val, depth);
+            return;
+        },
+        .auto => {},
+        else => @compileError(field.name ++ ": unsupported kind for this position"),
+    }
+
+    const can_omit = field.omit_zero and (is_optional or has_zero_default);
+
+    if (V == []const u8) {
+        if (can_omit and val.len == 0) return;
+        try appendBytesField(out, gpa, field.number, val);
+        return;
+    }
+
+    switch (@typeInfo(V)) {
+        .bool => {
+            if (can_omit and !val) return;
+            try appendTag(out, gpa, field.number, .varint);
+            try appendVarint(out, gpa, @intFromBool(val));
+        },
+        .int => |info| {
+            if (info.bits != 32 and info.bits != 64) {
+                @compileError(field.name ++ ": only i32 and i64 are supported");
+            }
+            if (can_omit and val == 0) return;
+            try appendTag(out, gpa, field.number, .varint);
+            try appendVarint(out, gpa, @bitCast(@as(i64, val)));
+        },
+        .@"struct" => {
+            if (V == std.json.Value) @compileError(field.name ++ ": std.json.Value needs an explicit kind");
+            const sub_fields = field.message orelse @compileError(field.name ++ ": struct field without a message table");
+            var sub: std.ArrayList(u8) = .empty;
+            defer sub.deinit(gpa);
+            try encodeFields(V, sub_fields, &sub, gpa, val, depth + 1);
+            if (is_optional or sub.items.len > 0 or !field.omit_zero or !has_zero_default) {
+                try appendBytesField(out, gpa, field.number, sub.items);
+            }
+        },
+        else => @compileError(field.name ++ ": unsupported field type " ++ @typeName(V)),
+    }
+}
+
+fn encodeTimeField(out: *std.ArrayList(u8), gpa: Allocator, number: u32, text: []const u8) Error!void {
+    const ts = try parseTime(text);
+    var sub: std.ArrayList(u8) = .empty;
+    defer sub.deinit(gpa);
+    if (ts.seconds != 0) {
+        try appendTag(&sub, gpa, 1, .varint);
+        try appendVarint(&sub, gpa, @bitCast(ts.seconds));
+    }
+    if (ts.nanos != 0) {
+        try appendTag(&sub, gpa, 2, .varint);
+        try appendVarint(&sub, gpa, @bitCast(@as(i64, ts.nanos)));
+    }
+    try appendBytesField(out, gpa, number, sub.items);
+}
+
+fn encodeQuantityField(out: *std.ArrayList(u8), gpa: Allocator, number: u32, text: []const u8) Error!void {
+    var sub: std.ArrayList(u8) = .empty;
+    defer sub.deinit(gpa);
+    if (text.len > 0) {
+        try appendBytesField(&sub, gpa, 1, text);
+    }
+    try appendBytesField(out, gpa, number, sub.items);
+}
+
+/// Encodes a JSON object into `message` Protobuf bytes (without type meta).
+pub fn encodeJson(message: *const Message, gpa: Allocator, value: std.json.Value) Error![]u8 {
+    const obj = switch (value) {
+        .object => |o| o,
+        else => return error.InvalidJsonField,
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try encodeJsonObject(message, &out, gpa, obj, 0);
+    return out.toOwnedSlice(gpa);
+}
+
+fn encodeJsonObject(
+    message: *const Message,
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    obj: std.json.ObjectMap,
+    depth: usize,
+) Error!void {
+    if (depth >= max_recursion_depth) return error.RecursionLimitExceeded;
+    for (message.fields) |*field| {
+        if (field.embedded) {
+            var sub: std.ArrayList(u8) = .empty;
+            defer sub.deinit(gpa);
+            try encodeJsonObject(field.message orelse return error.InvalidJsonField, &sub, gpa, obj, depth + 1);
+            if (sub.items.len > 0) {
+                try appendBytesField(out, gpa, field.number, sub.items);
+            }
+        } else {
+            const val = obj.get(field.json) orelse continue;
+            if (val == .null) continue;
+            try encodeJsonField(out, gpa, field, val, depth);
+        }
+    }
+}
+
+fn encodeJsonField(
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    field: *const MessageField,
+    val: std.json.Value,
+    depth: usize,
+) Error!void {
+    if (depth >= max_recursion_depth) return error.RecursionLimitExceeded;
+    if (val == .null) return;
+
+    if (field.map) {
+        const map_obj = switch (val) {
+            .object => |o| o,
+            else => return error.InvalidJsonField,
+        };
+        const keys = map_obj.keys();
+        const indices = try gpa.alloc(usize, keys.len);
+        defer gpa.free(indices);
+        for (indices, 0..) |*slot, idx| slot.* = idx;
+        const SortCtx = struct {
+            keys: []const []const u8,
+            pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+                return std.mem.order(u8, ctx.keys[a], ctx.keys[b]) == .lt;
+            }
+        };
+        std.mem.sort(usize, indices, SortCtx{ .keys = keys }, SortCtx.lessThan);
+        const vals = map_obj.values();
+        for (indices) |idx| {
+            const k = keys[idx];
+            const v = vals[idx];
+            if (v == .null) continue;
+            var entry: std.ArrayList(u8) = .empty;
+            defer entry.deinit(gpa);
+            try appendBytesField(&entry, gpa, 1, k);
+            try encodeJsonScalar(&entry, gpa, field, 2, false, v, depth + 1);
+            try appendBytesField(out, gpa, field.number, entry.items);
+        }
+        return;
+    }
+
+    if (field.repeated) {
+        const arr = switch (val) {
+            .array => |a| a,
+            else => return error.InvalidJsonField,
+        };
+        for (arr.items) |elem| {
+            if (elem == .null) {
+                if (field.type == .time or field.type == .micro_time or field.type == .raw_json) {
+                    try appendBytesField(out, gpa, field.number, &.{});
+                }
+                continue;
+            }
+            try encodeJsonScalar(out, gpa, field, field.number, false, elem, depth);
+        }
+        return;
+    }
+
+    try encodeJsonScalar(out, gpa, field, field.number, field.omit_zero, val, depth);
+}
+
+fn encodeJsonScalar(
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    field: *const MessageField,
+    number: u32,
+    omit_zero: bool,
+    val: std.json.Value,
+    depth: usize,
+) Error!void {
+    if (depth >= max_recursion_depth) return error.RecursionLimitExceeded;
+    switch (field.type) {
+        .string => {
+            const s = switch (val) {
+                .string => |str| str,
+                else => return error.InvalidJsonField,
+            };
+            if (omit_zero and s.len == 0) return;
+            try appendBytesField(out, gpa, number, s);
+        },
+        .bytes => {
+            const s = switch (val) {
+                .string => |str| str,
+                else => return error.InvalidJsonField,
+            };
+            const raw = try decodeBase64(gpa, s);
+            defer gpa.free(raw);
+            if (omit_zero and raw.len == 0) return;
+            try appendBytesField(out, gpa, number, raw);
+        },
+        .bool => {
+            const b = switch (val) {
+                .bool => |bv| bv,
+                else => return error.InvalidJsonField,
+            };
+            if (omit_zero and !b) return;
+            try appendTag(out, gpa, number, .varint);
+            try appendVarint(out, gpa, @intFromBool(b));
+        },
+        .int32 => {
+            const iv: i32 = switch (val) {
+                .integer => |i| std.math.cast(i32, i) orelse return error.InvalidJsonField,
+                .number_string => |s| std.fmt.parseInt(i32, s, 10) catch return error.InvalidJsonField,
+                else => return error.InvalidJsonField,
+            };
+            if (omit_zero and iv == 0) return;
+            try appendTag(out, gpa, number, .varint);
+            try appendVarint(out, gpa, @bitCast(@as(i64, iv)));
+        },
+        .int64 => {
+            const iv: i64 = switch (val) {
+                .integer => |i| i,
+                .number_string => |s| std.fmt.parseInt(i64, s, 10) catch return error.InvalidJsonField,
+                else => return error.InvalidJsonField,
+            };
+            if (omit_zero and iv == 0) return;
+            try appendTag(out, gpa, number, .varint);
+            try appendVarint(out, gpa, @bitCast(iv));
+        },
+        .double => {
+            const fv: f64 = switch (val) {
+                .float => |f| f,
+                .integer => |i| @floatFromInt(i),
+                .number_string => |s| std.fmt.parseFloat(f64, s) catch return error.InvalidJsonField,
+                else => return error.InvalidJsonField,
+            };
+            if (omit_zero and fv == 0) return;
+            try appendFixed64Field(out, gpa, number, @bitCast(fv));
+        },
+        .message => {
+            const child_obj = switch (val) {
+                .object => |o| o,
+                else => return error.InvalidJsonField,
+            };
+            const child_msg = field.message orelse return error.InvalidJsonField;
+            var sub: std.ArrayList(u8) = .empty;
+            defer sub.deinit(gpa);
+            try encodeJsonObject(child_msg, &sub, gpa, child_obj, depth + 1);
+            if (omit_zero and sub.items.len == 0) return;
+            try appendBytesField(out, gpa, number, sub.items);
+        },
+        .time, .micro_time => {
+            const s = switch (val) {
+                .string => |str| str,
+                else => return error.InvalidJsonField,
+            };
+            try encodeTimeField(out, gpa, number, s);
+        },
+        .quantity => {
+            const s = switch (val) {
+                .string => |str| str,
+                else => return error.InvalidJsonField,
+            };
+            try encodeQuantityField(out, gpa, number, s);
+        },
+        .int_or_string => {
+            var sub: std.ArrayList(u8) = .empty;
+            defer sub.deinit(gpa);
+            switch (val) {
+                .integer => |i| {
+                    const iv = std.math.cast(i32, i) orelse return error.InvalidJsonField;
+                    try appendTag(&sub, gpa, 1, .varint);
+                    try appendVarint(&sub, gpa, 0);
+                    try appendTag(&sub, gpa, 2, .varint);
+                    try appendVarint(&sub, gpa, @bitCast(@as(i64, iv)));
+                },
+                .string => |s| {
+                    try appendTag(&sub, gpa, 1, .varint);
+                    try appendVarint(&sub, gpa, 1);
+                    try appendBytesField(&sub, gpa, 3, s);
+                },
+                else => return error.InvalidJsonField,
+            }
+            try appendBytesField(out, gpa, number, sub.items);
+        },
+        .raw_json => {
+            const raw = try std.json.Stringify.valueAlloc(gpa, val, .{});
+            defer gpa.free(raw);
+            var sub: std.ArrayList(u8) = .empty;
+            defer sub.deinit(gpa);
+            try appendBytesField(&sub, gpa, 1, raw);
+            try appendBytesField(out, gpa, number, sub.items);
+        },
+        .string_list => {
+            const arr = switch (val) {
+                .array => |a| a,
+                else => return error.InvalidJsonField,
+            };
+            var sub: std.ArrayList(u8) = .empty;
+            defer sub.deinit(gpa);
+            for (arr.items) |elem| {
+                const s = switch (elem) {
+                    .string => |str| str,
+                    else => return error.InvalidJsonField,
+                };
+                try appendBytesField(&sub, gpa, 1, s);
+            }
+            try appendBytesField(out, gpa, number, sub.items);
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// runtime.Unknown envelope encoding & decoding
+
+fn nonEmptyOrNull(s: ?[]const u8) ?[]const u8 {
+    const v = s orelse return null;
+    return if (v.len > 0) v else null;
+}
+
+fn readMetaField(value: anytype, comptime field_name: []const u8) ?[]const u8 {
+    const T = @TypeOf(value);
+    if (comptime !@hasField(T, field_name)) return null;
+    const F = @FieldType(T, field_name);
+    if (comptime F == []const u8) return nonEmptyOrNull(@field(value, field_name));
+    if (comptime F == ?[]const u8) return nonEmptyOrNull(@field(value, field_name));
+    return null;
+}
+
+fn setMetaField(comptime T: type, arena: Allocator, out: *T, comptime field_name: []const u8, val: []const u8) Error!void {
+    if (comptime !@hasField(T, field_name)) return;
+    if (val.len == 0) return;
+    const F = @FieldType(T, field_name);
+    if (comptime (F == ?[]const u8 or F == []const u8)) {
+        @field(out.*, field_name) = try arena.dupe(u8, val);
+    }
+}
+
+const DecodedTypeMeta = struct {
+    api_version: []const u8 = "",
+    kind: []const u8 = "",
+};
+
+fn decodeTypeMeta(bytes: []const u8) Error!DecodedTypeMeta {
+    var api_version: []const u8 = "";
+    var kind: []const u8 = "";
+    var wire: Wire = .{ .bytes = bytes };
+    while (!wire.atEnd()) {
+        const t = try wire.tag();
+        switch (t.number) {
+            1 => {
+                try expectWire(t.wire, .len);
+                api_version = try wire.lenPrefixed();
+            },
+            2 => {
+                try expectWire(t.wire, .len);
+                kind = try wire.lenPrefixed();
+            },
+            else => try wire.skip(t.wire),
+        }
+    }
+    return .{ .api_version = api_version, .kind = kind };
+}
+
+/// Encodes `value` inside a Kubernetes `k8s\x00` + `runtime.Unknown` envelope.
+/// Caller owns the returned slice.
+pub fn encodeUnknown(comptime T: type, gpa: Allocator, value: T, type_meta: TypeMeta) Error![]u8 {
+    const api_version = nonEmptyOrNull(type_meta.api_version) orelse readMetaField(value, "apiVersion") orelse "";
+    const kind = nonEmptyOrNull(type_meta.kind) orelse readMetaField(value, "kind") orelse (comptime schema.kindOf(T) orelse "");
+
+    const raw = try encode(T, gpa, value);
+    defer gpa.free(raw);
+
+    var tm: std.ArrayList(u8) = .empty;
+    defer tm.deinit(gpa);
+    if (api_version.len > 0) try appendBytesField(&tm, gpa, 1, api_version);
+    if (kind.len > 0) try appendBytesField(&tm, gpa, 2, kind);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, magic);
+    try appendBytesField(&out, gpa, type_meta_field, tm.items);
+    try appendBytesField(&out, gpa, raw_field, raw);
+    try appendBytesField(&out, gpa, content_encoding_field, "");
+    try appendBytesField(&out, gpa, content_type_field, "");
+    return out.toOwnedSlice(gpa);
+}
+
+/// Decodes a single Kubernetes object from a `k8s\x00` + `runtime.Unknown` body into `arena`.
+pub fn decodeUnknown(comptime T: type, arena: Allocator, body: []const u8) Error!T {
+    if (body.len < magic.len or !std.mem.eql(u8, body[0..magic.len], magic)) return error.BadMagic;
+
+    var tm: DecodedTypeMeta = .{};
+    var raw: ?[]const u8 = null;
+    var wire: Wire = .{ .bytes = body, .pos = magic.len };
+    while (!wire.atEnd()) {
+        const t = try wire.tag();
+        switch (t.number) {
+            type_meta_field => {
+                try expectWire(t.wire, .len);
+                tm = try decodeTypeMeta(try wire.lenPrefixed());
+            },
+            raw_field => {
+                try expectWire(t.wire, .len);
+                raw = try wire.lenPrefixed();
+            },
+            content_encoding_field => {
+                try expectWire(t.wire, .len);
+                const enc = try wire.lenPrefixed();
+                if (enc.len != 0) return error.UnsupportedContentEncoding;
+            },
+            content_type_field => {
+                try expectWire(t.wire, .len);
+                _ = try wire.lenPrefixed();
+            },
+            else => try wire.skip(t.wire),
+        }
+    }
+
+    var value = try decode(T, arena, raw orelse "");
+    try setMetaField(T, arena, &value, "apiVersion", tm.api_version);
+    try setMetaField(T, arena, &value, "kind", tm.kind);
+    return value;
+}
+
+/// Decodes a single Kubernetes object from a `k8s\x00` + `runtime.Unknown` body into a self-owned `Parsed(T)`.
+pub fn decodeUnknownOwned(comptime T: type, gpa: Allocator, body: []const u8) Error!Parsed(T) {
+    const arena = try gpa.create(std.heap.ArenaAllocator);
+    errdefer gpa.destroy(arena);
+    arena.* = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+
+    const value = try decodeUnknown(T, arena.allocator(), body);
+    return .{ .arena = arena, .value = value };
+}
+
+/// Decodes a Kubernetes list from a `k8s\x00` + `runtime.Unknown` body into a self-owned `Parsed(types.List(T))`.
+pub fn decodeListOwned(comptime T: type, gpa: Allocator, body: []const u8, options: ListOptions) ListError!Parsed(types.List(T)) {
+    const arena = try gpa.create(std.heap.ArenaAllocator);
+    errdefer gpa.destroy(arena);
+    arena.* = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    var reader: std.Io.Reader = .fixed(body);
+    var decoder = try ListDecoder(T).init(gpa, &reader, options);
+    defer decoder.deinit();
+
+    var items: std.ArrayList(T) = .empty;
+    while (try decoder.next(a)) |item| {
+        try items.append(a, item);
+    }
+
+    const tm = decoder.typeMeta();
+    const lm = decoder.listMeta();
+
+    const list_api_version: []const u8 = if (tm.api_version) |v| try a.dupe(u8, v) else "";
+    const default_list_kind: []const u8 = comptime if (schema.kindOf(T)) |k| k ++ "List" else "";
+    const list_kind: []const u8 = if (tm.kind) |k| try a.dupe(u8, k) else default_list_kind;
+
+    const default_item_kind: []const u8 = comptime (schema.kindOf(T) orelse "");
+    const raw_item_kind: []const u8 = if (tm.kind) |k|
+        (if (std.mem.endsWith(u8, k, "List") and k.len > "List".len) k[0 .. k.len - "List".len] else default_item_kind)
+    else
+        default_item_kind;
+    const item_kind: []const u8 = if (raw_item_kind.len > 0) try a.dupe(u8, raw_item_kind) else "";
+
+    for (items.items) |*item| {
+        if (comptime @hasField(T, "apiVersion")) {
+            if (list_api_version.len > 0) {
+                const F = @FieldType(T, "apiVersion");
+                if (comptime (F == ?[]const u8 or F == []const u8)) {
+                    @field(item.*, "apiVersion") = list_api_version;
+                }
+            }
+        }
+        if (comptime @hasField(T, "kind")) {
+            if (item_kind.len > 0) {
+                const F = @FieldType(T, "kind");
+                if (comptime (F == ?[]const u8 or F == []const u8)) {
+                    @field(item.*, "kind") = item_kind;
+                }
+            }
+        }
+    }
+
+    return .{
+        .arena = arena,
+        .value = .{
+            .apiVersion = list_api_version,
+            .kind = list_kind,
+            .items = try items.toOwnedSlice(a),
+            .metadata = .{
+                .resourceVersion = if (lm.resource_version) |v| try a.dupe(u8, v) else null,
+                .@"continue" = if (lm.continue_token) |v| try a.dupe(u8, v) else null,
+            },
+        },
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Streaming list decoding
 
@@ -750,8 +1554,10 @@ pub const ListOptions = struct {
 /// underlying reader, which the caller can inspect for the transport cause.
 pub const ListError = Error || error{ReadFailed};
 
+const type_meta_field = 1;
 const raw_field = 2;
 const content_encoding_field = 3;
+const content_type_field = 4;
 const list_meta_field = 1;
 const list_items_field = 2;
 const max_envelope_field: usize = 64 << 10;
@@ -769,6 +1575,7 @@ pub fn ListDecoder(comptime T: type) type {
         options: ListOptions,
         buffer: std.ArrayList(u8) = .empty,
         raw_left: u64 = 0,
+        type_meta: TypeMeta = .{},
         meta: ListMeta = .{},
         meta_arena: std.heap.ArenaAllocator,
         finished: bool = false,
@@ -838,6 +1645,10 @@ pub fn ListDecoder(comptime T: type) type {
             return self.meta;
         }
 
+        pub fn typeMeta(self: *const Self) TypeMeta {
+            return self.type_meta;
+        }
+
         /// Null at a clean end of the body (between envelope fields).
         fn envelopeTag(self: *Self) ListError!?Tag {
             _ = self.reader.peekByte() catch |err| return switch (err) {
@@ -848,6 +1659,21 @@ pub fn ListDecoder(comptime T: type) type {
         }
 
         fn envelopeField(self: *Self, t: Tag) ListError!void {
+            if (t.number == type_meta_field) {
+                try expectWire(t.wire, .len);
+                const len = try self.streamVarint(null);
+                if (len > max_envelope_field) return error.Malformed;
+                const n: usize = @intCast(len);
+                try self.buffer.resize(self.gpa, n);
+                self.reader.readSliceAll(self.buffer.items) catch |err| return mapRead(err);
+                const tm = try decodeTypeMeta(self.buffer.items);
+                const ma = self.meta_arena.allocator();
+                self.type_meta = .{
+                    .api_version = if (tm.api_version.len == 0) null else try ma.dupe(u8, tm.api_version),
+                    .kind = if (tm.kind.len == 0) null else try ma.dupe(u8, tm.kind),
+                };
+                return;
+            }
             if (t.number == content_encoding_field) {
                 try expectWire(t.wire, .len);
                 const len = try self.streamVarint(null);

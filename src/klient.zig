@@ -2,7 +2,7 @@
 ///
 /// A Kubernetes client library for Zig, providing:
 /// - Typed CRUD on 73 Kubernetes resource types across 19 API groups (through 1.37)
-/// - Bearer token and exec credential authentication (mTLS is not available on Zig 0.17.0)
+/// - Bearer token and exec credential authentication (plus mTLS, insecure_skip_verify, and server_name when built with -Dh2=true)
 /// - Retry logic with exponential backoff
 /// - Watch API for real-time resource updates
 /// - Thread-safe connection pooling
@@ -233,6 +233,8 @@ pub const WatchErrorDetail = watch.WatchErrorDetail;
 
 pub const tls = @import("k8s/tls.zig");
 pub const TlsConfig = tls.TlsConfig;
+pub const curl_transport = @import("k8s/curl_transport.zig");
+pub const tls_c_enabled: bool = curl_transport.enabled;
 
 pub const crd = @import("k8s/crd.zig");
 pub const CRDInfo = crd.CRDInfo;

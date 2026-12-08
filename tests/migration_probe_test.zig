@@ -30,9 +30,11 @@ test "probe: entire klient surface compiles" {
     std.testing.refAllDecls(klient.duckdb);
     std.testing.refAllDecls(klient.discovery);
     std.testing.refAllDecls(klient.protobuf);
+    std.testing.refAllDecls(klient.curl_transport);
     std.testing.refAllDecls(klient.byte_queue);
     std.testing.refAllDecls(klient.list_policy);
     std.testing.refAllDecls(klient.path);
+    _ = klient.tls_c_enabled;
 }
 
 test "probe: generic Informer(T) and Watcher(T) instantiate" {
@@ -75,6 +77,17 @@ test "probe: generic Informer(T) and Watcher(T) instantiate" {
 test "probe: ResourceClient(T) instantiates" {
     const RC = klient.ResourceClient(klient.types.Pod);
     std.testing.refAllDecls(RC);
+
+    const PodsRC = @FieldType(klient.Pods, "client");
+    _ = &PodsRC.getProtobuf;
+    _ = &PodsRC.listProtobuf;
+    _ = &PodsRC.listWithOptionsProtobuf;
+    _ = &PodsRC.listAllProtobuf;
+    _ = &PodsRC.listAllWithOptionsProtobuf;
+    _ = &PodsRC.createProtobuf;
+    _ = &PodsRC.createWithOptionsProtobuf;
+    _ = &PodsRC.updateProtobuf;
+    _ = &PodsRC.updateWithOptionsProtobuf;
 }
 
 // refAllDecls is SHALLOW — it references a namespace's top-level decls (types/consts)
@@ -87,6 +100,8 @@ test "probe: ResourceClient(T) instantiates" {
 test "probe: streaming subsystem method bodies compile on 0.16" {
     const ws = klient.websocket;
     _ = &ws.WebSocketClient.init;
+    _ = &ws.WebSocketClient.initWithTls;
+    _ = &klient.WebSocketClient.initWithTls;
     _ = &ws.WebSocketClient.deinit;
     _ = &ws.WebSocketClient.connect;
     _ = &ws.WebSocketConnection.deinit;
@@ -151,4 +166,43 @@ test "probe: remaining module method bodies compile on 0.16" {
     _ = &klient.DuckDbCli.queryJson;
     _ = &klient.DuckDbCli.queryK8sListJson;
     _ = &klient.DuckDbCli.exportJsonToParquet;
+}
+
+test "probe: typed Protobuf encode/decode and parseTime" {
+    const allocator = std.testing.allocator;
+    _ = &klient.protobuf.parseTime;
+    _ = try klient.protobuf.parseTime("2026-12-08T00:00:00Z");
+
+    var containers = [_]klient.types.Container{
+        .{
+            .name = "app",
+            .image = "nginx:1.27",
+        },
+    };
+    const pod: klient.types.Pod = .{
+        .metadata = .{
+            .name = "probe-pod",
+            .namespace = "default",
+        },
+        .spec = .{
+            .containers = &containers,
+        },
+    };
+
+    const raw = try klient.protobuf.encode(klient.types.Pod, allocator, pod);
+    defer allocator.free(raw);
+    try std.testing.expect(raw.len > 0);
+
+    const type_meta: klient.protobuf.TypeMeta = if (@hasField(klient.protobuf.TypeMeta, "api_version"))
+        .{ .api_version = "v1", .kind = "Pod" }
+    else
+        .{ .apiVersion = "v1", .kind = "Pod" };
+
+    const unknown = try klient.protobuf.encodeUnknown(klient.types.Pod, allocator, pod, type_meta);
+    defer allocator.free(unknown);
+    try std.testing.expect(std.mem.startsWith(u8, unknown, "k8s\x00"));
+
+    var decoded = try klient.protobuf.decodeUnknownOwned(klient.types.Pod, allocator, unknown);
+    defer decoded.deinit();
+    try std.testing.expectEqualStrings("probe-pod", decoded.value.metadata.name);
 }
