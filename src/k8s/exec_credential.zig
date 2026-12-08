@@ -1,6 +1,14 @@
 const std = @import("std");
 const log = std.log.scoped(.klient);
 
+/// Cluster connection metadata passed via `KUBERNETES_EXEC_INFO` when
+/// `ExecConfig.provideClusterInfo` is enabled.
+pub const ClusterExecInfo = struct {
+    server: []const u8,
+    certificate_authority_data: ?[]const u8 = null,
+    insecure_skip_tls_verify: ?bool = null,
+};
+
 /// ExecCredential configuration from kubeconfig
 pub const ExecConfig = struct {
     /// Command to execute
@@ -20,6 +28,20 @@ pub const ExecConfig = struct {
 
     /// Provide cluster info to command
     provideClusterInfo: bool = false,
+
+    /// Cluster metadata serialized into `KUBERNETES_EXEC_INFO` when `provideClusterInfo` is true
+    cluster: ?ClusterExecInfo = null,
+
+    /// Free the outer `args` and `env` slices allocated with `allocator` (for
+    /// example by `awsEksConfig`, `azureAksConfig`, or `oidcConfig`).
+    /// Individual string slices inside `args` and `env` are caller-owned or
+    /// string literals and are not freed here.
+    pub fn deinit(self: *ExecConfig, allocator: std.mem.Allocator) void {
+        if (self.args) |args| allocator.free(args);
+        if (self.env) |env| allocator.free(env);
+        self.args = null;
+        self.env = null;
+    }
 };
 
 pub const EnvVar = struct {
@@ -67,28 +89,61 @@ pub fn executeCredentialPlugin(
         }
     }
 
-    // Merge config.env onto the inherited process environment when specified.
+    // Merge config.env and/or KUBERNETES_EXEC_INFO onto the inherited process environment.
+    const needs_cluster_info = config.provideClusterInfo and config.cluster != null;
+    const has_env = config.env != null and config.env.?.len > 0;
     var merged_env: ?std.process.Environ.Map = null;
     defer if (merged_env) |*m| m.deinit();
-    if (config.env) |envs| {
-        if (envs.len > 0) {
-            var env_map = std.process.Environ.Map.init(allocator);
-            errdefer env_map.deinit();
+    if (has_env or needs_cluster_info) {
+        var env_map = std.process.Environ.Map.init(allocator);
+        errdefer env_map.deinit();
 
-            var i: usize = 0;
-            while (std.c.environ[i]) |entry_ptr| : (i += 1) {
-                const entry = std.mem.span(entry_ptr);
-                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
-                const key = entry[0..eq];
-                if (!std.process.Environ.Map.validateKeyForPut(key)) continue;
-                try env_map.put(key, entry[eq + 1 ..]);
-            }
+        var i: usize = 0;
+        while (std.c.environ[i]) |entry_ptr| : (i += 1) {
+            const entry = std.mem.span(entry_ptr);
+            const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+            const key = entry[0..eq];
+            if (!std.process.Environ.Map.validateKeyForPut(key)) continue;
+            try env_map.put(key, entry[eq + 1 ..]);
+        }
+        if (config.env) |envs| {
             for (envs) |ev| {
                 if (!std.process.Environ.Map.validateKeyForPut(ev.name)) return error.InvalidEnvVarName;
                 try env_map.put(ev.name, ev.value);
             }
-            merged_env = env_map;
         }
+        if (needs_cluster_info) {
+            const cluster = config.cluster.?;
+            const WireCluster = struct {
+                server: []const u8,
+                @"certificate-authority-data": ?[]const u8 = null,
+                @"insecure-skip-tls-verify": ?bool = null,
+            };
+            const WireExecInfo = struct {
+                apiVersion: []const u8,
+                kind: []const u8 = "ExecCredential",
+                spec: struct {
+                    cluster: WireCluster,
+                },
+            };
+            const exec_info_json = try std.json.Stringify.valueAlloc(
+                allocator,
+                WireExecInfo{
+                    .apiVersion = config.apiVersion,
+                    .spec = .{
+                        .cluster = .{
+                            .server = cluster.server,
+                            .@"certificate-authority-data" = cluster.certificate_authority_data,
+                            .@"insecure-skip-tls-verify" = cluster.insecure_skip_tls_verify,
+                        },
+                    },
+                },
+                .{ .emit_null_optional_fields = false },
+            );
+            defer allocator.free(exec_info_json);
+            try env_map.put("KUBERNETES_EXEC_INFO", exec_info_json);
+        }
+        merged_env = env_map;
     }
 
     // stdin is closed: an interactive plugin must not block on the caller's terminal.
@@ -289,6 +344,7 @@ fn matchKvTokenField(input: []const u8, start: usize) ?TokenSpan {
 /// AWS EKS credential plugin (aws-iam-authenticator or aws eks get-token)
 pub fn awsEksConfig(allocator: std.mem.Allocator, cluster_name: []const u8) !ExecConfig {
     var args = std.ArrayList([]const u8).empty;
+    errdefer args.deinit(allocator);
     try args.append(allocator, "eks");
     try args.append(allocator, "get-token");
     try args.append(allocator, "--cluster-name");
@@ -316,13 +372,18 @@ pub fn gcpGkeConfig(allocator: std.mem.Allocator) !ExecConfig {
 /// Azure AKS credential plugin (kubelogin)
 pub fn azureAksConfig(allocator: std.mem.Allocator, server_id: []const u8) !ExecConfig {
     var args = std.ArrayList([]const u8).empty;
+    errdefer args.deinit(allocator);
     try args.append(allocator, "get-token");
     try args.append(allocator, "--server-id");
     try args.append(allocator, server_id);
     try args.append(allocator, "--login");
     try args.append(allocator, "azurecli");
 
+    const owned_args = try args.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_args);
+
     var envs = std.ArrayList(EnvVar).empty;
+    errdefer envs.deinit(allocator);
     try envs.append(allocator, .{
         .name = "AAD_SERVICE_PRINCIPAL_CLIENT_ID",
         .value = "",
@@ -330,7 +391,7 @@ pub fn azureAksConfig(allocator: std.mem.Allocator, server_id: []const u8) !Exec
 
     return ExecConfig{
         .command = "kubelogin",
-        .args = try args.toOwnedSlice(allocator),
+        .args = owned_args,
         .env = try envs.toOwnedSlice(allocator),
         .apiVersion = "client.authentication.k8s.io/v1beta1",
         .installHint = "Install kubelogin: https://azure.github.io/kubelogin/",
@@ -344,6 +405,7 @@ pub fn oidcConfig(
     client_id: []const u8,
 ) !ExecConfig {
     var args = std.ArrayList([]const u8).empty;
+    errdefer args.deinit(allocator);
     try args.append(allocator, "oidc-login");
     try args.append(allocator, "get-token");
     try args.append(allocator, "--oidc-issuer-url");

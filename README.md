@@ -310,7 +310,9 @@ defer client.deinit();
 ### With AWS EKS Authentication
 
 ```zig
-const aws_config = try klient.awsEksConfig(allocator, "my-cluster");
+var aws_config = try klient.awsEksConfig(allocator, "my-cluster");
+defer aws_config.deinit(allocator);
+
 // Returns a std.json.Parsed(ExecCredential) — it owns the token memory.
 var cred = try klient.exec_credential.executeCredentialPlugin(allocator, io, aws_config);
 defer cred.deinit();
@@ -556,8 +558,11 @@ session.detach();
 
 ### Port Forward (WebSocket)
 
+`PortForwarder` speaks the Kubernetes `v4.channel.k8s.io` port-forward stream directly
+without automatically binding local TCP sockets — callers wire their own local listener
+or drive the multiplexed channels in memory.
+
 ```zig
-// Forward local ports to pod
 var forwarder = klient.PortForwarder.init(allocator, &ws_client);
 
 var forward_session = try forwarder.forward("my-pod", "default", .{
@@ -568,14 +573,13 @@ var forward_session = try forwarder.forward("my-pod", "default", .{
 });
 defer forward_session.deinit();
 
-// Ports are now forwarded
-// Access pod's port 80 via localhost:8080
-// Access pod's port 5432 via localhost:5432
+// Multiplex traffic over port index 0 (remote port 80)
+try forward_session.forwardToRemote(0, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
 
-// Keep session alive
-while (forward_session.isActive()) {
-    std.Thread.sleep(1 * std.time.ns_per_s);
-}
+const msg = try forward_session.receiveFromRemote();
+defer msg.deinit(allocator);
+
+std.debug.print("Channel {d}: {s}\n", .{ msg.channel, msg.data });
 ```
 
 ### Field and Label Selectors

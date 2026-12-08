@@ -2,11 +2,11 @@ const std = @import("std");
 const log = std.log.scoped(.klient);
 const K8sClient = @import("client.zig").K8sClient;
 
-const proxy_urls = [_][]const u8{
-    "http://127.0.0.1:8080",
-    "http://localhost:8080",
+pub const proxy_urls = [_][]const u8{
     "http://127.0.0.1:8001",
     "http://localhost:8001",
+    "http://127.0.0.1:8080",
+    "http://localhost:8080",
 };
 
 /// Try connecting to a single URL. Returns a live-tested client or null.
@@ -16,13 +16,14 @@ fn tryConnect(allocator: std.mem.Allocator, io: std.Io, url: []const u8, namespa
         .server = url,
         .token = null,
         .namespace = namespace,
+        .retry_config = .{ .max_attempts = 0 },
     }) catch return null;
 
     const info = client.getClusterInfo() catch {
         client.deinit();
         return null;
     };
-    allocator.free(info.k8s_version);
+    info.deinit(allocator);
 
     return client;
 }
@@ -80,8 +81,7 @@ fn tryProxyConnection(allocator: std.mem.Allocator, io: std.Io, namespace: ?[]co
 
 /// Check if kubectl proxy is running on standard ports.
 pub fn isProxyRunning(allocator: std.mem.Allocator, io: std.Io) bool {
-    // Only check the two most common proxy ports
-    for (proxy_urls[0..2]) |url| {
+    for (proxy_urls) |url| {
         if (tryConnect(allocator, io, url, "default")) |*client| {
             var c = client.*;
             c.deinit();

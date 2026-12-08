@@ -69,13 +69,19 @@ pub const TlsConfig = struct {
 
 /// Decode base64-encoded certificate data from kubeconfig
 pub fn decodeBase64Cert(allocator: std.mem.Allocator, base64_data: []const u8) ![]u8 {
-    const decoder = std.base64.standard.Decoder;
-    const max_size = try decoder.calcSizeForSlice(base64_data);
+    const base64 = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    const trimmed = std.mem.trim(u8, base64_data, " \t\r\n");
+    const upper = base64.calcSizeUpperBound(trimmed.len);
 
-    var decoded = try allocator.alloc(u8, max_size);
-    errdefer allocator.free(decoded);
+    const buf = try allocator.alloc(u8, upper);
+    const actual_len = base64.decode(buf, trimmed) catch |err| {
+        allocator.free(buf);
+        return err;
+    };
 
-    try decoder.decode(decoded, base64_data);
-    const actual_size = decoder.calcSizeForSlice(base64_data) catch max_size;
-    return allocator.realloc(decoded, actual_size) catch decoded[0..actual_size];
+    if (actual_len == upper) return buf;
+    return allocator.realloc(buf, actual_len) catch |err| {
+        allocator.free(buf);
+        return err;
+    };
 }

@@ -27,6 +27,7 @@ pub const Error = error{
     DuckDbNotFound,
     DuckDbFailed,
     PayloadTooLarge,
+    OutputTooLarge,
     InvalidSql,
 };
 
@@ -91,6 +92,8 @@ pub const DuckDbCli = struct {
     io: std.Io,
     /// Absolute path to the `duckdb` binary, or null when it is not installed.
     binary: ?[]u8,
+    /// Synchronizes lazy `workspace` creation and `sequence` allocation.
+    mutex: std.Io.Mutex = .init,
     /// Private scratch directory created on first temp write and removed on deinit.
     workspace: ?[]u8 = null,
     /// Monotonic counter for temp filenames inside `workspace`.
@@ -250,30 +253,34 @@ pub const DuckDbCli = struct {
     fn runSql(self: *DuckDbCli, sql: []const u8, opts: QueryOptions) !QueryResult {
         const binary = self.binary orelse return Error.DuckDbNotFound;
 
+        const sql_path = try self.writeTemp("query", ".sql", sql);
+        defer self.removeTemp(sql_path);
+
         const argv = [_][]const u8{
             binary,
             ":memory:",
+            "-no-init",
             "-no-stdin",
             opts.format.cliFlag(),
-            "-c",
-            sql,
+            "-f",
+            sql_path,
         };
 
         const result = std.process.run(self.allocator, self.io, .{
             .argv = &argv,
             .stdout_limit = .limited(opts.max_output_bytes),
             .stderr_limit = .limited(opts.max_output_bytes),
-        }) catch return Error.DuckDbFailed;
+        }) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.StreamTooLong => Error.OutputTooLarge,
+            else => Error.DuckDbFailed,
+        };
         errdefer self.allocator.free(result.stdout);
         errdefer self.allocator.free(result.stderr);
 
         const exit_code: u8 = switch (result.term) {
             .exited => |code| code,
-            else => {
-                self.allocator.free(result.stdout);
-                self.allocator.free(result.stderr);
-                return Error.DuckDbFailed;
-            },
+            else => return Error.DuckDbFailed,
         };
 
         return .{
@@ -288,14 +295,18 @@ pub const DuckDbCli = struct {
 
     pub fn writeTemp(self: *DuckDbCli, prefix: []const u8, suffix: []const u8, content: []const u8) ![]u8 {
         if (content.len > max_payload_bytes) return Error.PayloadTooLarge;
-        const dir = try self.ensureWorkspace();
+        const name = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
 
-        self.sequence += 1;
-        const name = try std.fmt.allocPrint(
-            self.allocator,
-            "{s}/{s}-{d}{s}",
-            .{ dir, prefix, self.sequence, suffix },
-        );
+            const dir = try self.ensureWorkspaceLocked();
+            self.sequence += 1;
+            break :blk try std.fmt.allocPrint(
+                self.allocator,
+                "{s}/{s}-{d}{s}",
+                .{ dir, prefix, self.sequence, suffix },
+            );
+        };
         errdefer self.allocator.free(name);
 
         try std.Io.Dir.cwd().writeFile(self.io, .{
@@ -312,6 +323,12 @@ pub const DuckDbCli = struct {
     }
 
     pub fn ensureWorkspace(self: *DuckDbCli) ![]const u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.ensureWorkspaceLocked();
+    }
+
+    fn ensureWorkspaceLocked(self: *DuckDbCli) ![]const u8 {
         if (self.workspace) |dir| return dir;
 
         const base = getenv("TMPDIR") orelse "/tmp";

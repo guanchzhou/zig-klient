@@ -196,26 +196,27 @@ pub const OpCode = enum(u8) {
     pong = 0xA,
 };
 
-/// Maximum WebSocket frame payload we will buffer (defends against a malicious
-/// cluster advertising a huge length to force an unbounded allocation).
-const max_frame_payload: u64 = 16 * 1024 * 1024;
+/// Maximum WebSocket frame/message payload we will buffer (defends against a
+/// malicious cluster advertising a huge length or streaming unbounded fragments).
+pub const max_frame_payload: u64 = 16 * 1024 * 1024;
 
 /// RFC 6455 §5.5: control frames carry at most 125 payload bytes and are never fragmented.
 const max_control_payload: u64 = 125;
 
-/// One decoded WebSocket frame. `payload` borrows the buffer passed to `readFrame`
-/// and is valid until that buffer is next used.
+/// One decoded WebSocket frame. `payload` borrows the buffer passed to
+/// `readFrame` / `readFramePart` and is valid until that buffer is next used.
 pub const Frame = struct {
     opcode: OpCode,
     payload: []const u8,
+    fin: bool = true,
 };
 
-/// Read and unmask one frame from a raw WebSocket byte stream into `buffer`.
+/// Read and unmask one RFC 6455 frame (complete or fragment) from a raw
+/// WebSocket byte stream into `buffer`.
 ///
 /// Rejects reserved opcodes and RSV bits (no extension is negotiated), control
-/// frames over 125 bytes or fragmented, payloads over 16 MiB, and fragmented data
-/// frames.
-pub fn readFrame(
+/// frames over 125 bytes or fragmented, and single frames over 16 MiB.
+pub fn readFramePart(
     allocator: std.mem.Allocator,
     reader: *std.Io.Reader,
     buffer: *std.ArrayList(u8),
@@ -271,9 +272,22 @@ pub fn readFrame(
         }
     }
 
-    if (!fin) return error.FragmentedFramesNotSupported;
+    return .{ .opcode = opcode, .payload = buffer.items, .fin = fin };
+}
 
-    return .{ .opcode = opcode, .payload = buffer.items };
+/// Read and unmask one unfragmented frame from a raw WebSocket byte stream into `buffer`.
+///
+/// Rejects reserved opcodes and RSV bits (no extension is negotiated), control
+/// frames over 125 bytes or fragmented, payloads over 16 MiB, and fragmented data
+/// frames.
+pub fn readFrame(
+    allocator: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    buffer: *std.ArrayList(u8),
+) !Frame {
+    const part = try readFramePart(allocator, reader, buffer);
+    if (!part.fin) return error.FragmentedFramesNotSupported;
+    return part;
 }
 
 /// Encode one masked client frame into `buffer` and write it to `writer`.
@@ -325,8 +339,10 @@ pub fn writeFrame(
 /// arrives, bounding CPU/IO against an infinite control-frame flood.
 pub const max_consecutive_control_frames: usize = 1024;
 
-/// Read frames until one carries a SPDY channel message. Pings are answered via
-/// `pong(context, payload)`; control frames are consumed in a loop up to
+/// Read frames until one carries a complete SPDY channel message, reassembling
+/// fragmented data messages across continuation frames per RFC 6455 §5.4. Pings
+/// are answered via `pong(context, payload)` (including when interleaved mid-
+/// fragmentation); control frames are consumed in a loop up to
 /// `max_consecutive_control_frames` so a peer cannot stall `receive` forever or
 /// overflow the stack.
 fn receiveChannelMessage(
@@ -336,28 +352,55 @@ fn receiveChannelMessage(
     context: anytype,
     pong: anytype,
 ) !ChannelMessage {
+    var message_buf: std.ArrayList(u8) = .empty;
+    defer message_buf.deinit(allocator);
+    var fragmented = false;
     var consecutive_control: usize = 0;
+
     while (true) {
-        const frame = try readFrame(allocator, reader, read_buffer);
-        switch (frame.opcode) {
+        const part = try readFramePart(allocator, reader, read_buffer);
+        switch (part.opcode) {
             .close => return error.ConnectionClosed,
             .ping => {
                 consecutive_control += 1;
                 if (consecutive_control > max_consecutive_control_frames) return error.TooManyControlFrames;
-                try pong(context, frame.payload);
+                try pong(context, part.payload);
             },
             .pong => {
                 consecutive_control += 1;
                 if (consecutive_control > max_consecutive_control_frames) return error.TooManyControlFrames;
             },
             .binary, .text => {
-                if (frame.payload.len < 1) return error.InvalidSPDYFrame;
-                return ChannelMessage{
-                    .channel = frame.payload[0],
-                    .data = try allocator.dupe(u8, frame.payload[1..]),
-                };
+                if (fragmented) return error.UnexpectedFrameType;
+                consecutive_control = 0;
+                if (part.fin) {
+                    if (part.payload.len < 1) return error.InvalidSPDYFrame;
+                    return ChannelMessage{
+                        .channel = part.payload[0],
+                        .data = try allocator.dupe(u8, part.payload[1..]),
+                    };
+                }
+                if (@as(u64, message_buf.items.len) + @as(u64, part.payload.len) > max_frame_payload) {
+                    return error.FrameTooLarge;
+                }
+                try message_buf.appendSlice(allocator, part.payload);
+                fragmented = true;
             },
-            .continuation => return error.UnexpectedFrameType,
+            .continuation => {
+                if (!fragmented) return error.UnexpectedFrameType;
+                consecutive_control = 0;
+                if (@as(u64, message_buf.items.len) + @as(u64, part.payload.len) > max_frame_payload) {
+                    return error.FrameTooLarge;
+                }
+                try message_buf.appendSlice(allocator, part.payload);
+                if (part.fin) {
+                    if (message_buf.items.len < 1) return error.InvalidSPDYFrame;
+                    return ChannelMessage{
+                        .channel = message_buf.items[0],
+                        .data = try allocator.dupe(u8, message_buf.items[1..]),
+                    };
+                }
+            },
         }
     }
 }

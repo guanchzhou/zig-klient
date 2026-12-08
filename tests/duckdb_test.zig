@@ -48,6 +48,7 @@ test "missing binary reports DuckDbNotFound and rejects empty SQL" {
     try testing.expect(!cli.available());
     try testing.expectError(duckdb.Error.InvalidSql, cli.query("   \n\t ", .{}));
     try testing.expectError(duckdb.Error.DuckDbNotFound, cli.query("SELECT 1", .{}));
+    try testing.expect(cli.workspace == null);
 }
 
 test "workspace is private (0700) and scratch files are owner-only (0600)" {
@@ -86,7 +87,9 @@ test "stub binary verifies argv assembly, JSON snapshot view, and exit status" {
         .sub_path = stub_path,
         .data =
         \\#!/bin/sh
-        \\printf 'argv=%s|%s|%s|%s|%s\n' "$1" "$2" "$3" "$4" "$5"
+        \\[ "$#" -eq 6 ] || exit 2
+        \\printf 'argv=%s|%s|%s|%s|%s|%s\nsql=' "$1" "$2" "$3" "$4" "$5" "$6"
+        \\cat "$6"
         \\exit 0
         \\
         ,
@@ -99,7 +102,19 @@ test "stub binary verifies argv assembly, JSON snapshot view, and exit status" {
         defer res.deinit(a);
         try testing.expect(res.ok);
         try testing.expectEqual(@as(u8, 0), res.exit_code);
-        try testing.expectEqualStrings("argv=:memory:|-no-stdin|-json|-c|SELECT 42\n", res.stdout);
+
+        const split_idx = std.mem.indexOf(u8, res.stdout, "\nsql=").?;
+        const argv_line = res.stdout[0..split_idx];
+        const sql_body = res.stdout[split_idx + "\nsql=".len ..];
+        const expected_prefix = "argv=:memory:|-no-init|-no-stdin|-json|-f|";
+
+        try testing.expect(std.mem.startsWith(u8, argv_line, expected_prefix));
+        try testing.expect(std.mem.endsWith(u8, argv_line, ".sql"));
+        try testing.expect(std.mem.indexOf(u8, argv_line, "SELECT 42") == null);
+        try testing.expectEqualStrings("SELECT 42", sql_body);
+
+        const sql_path = argv_line[expected_prefix.len..];
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, sql_path, .{}));
     }
 
     {
@@ -110,8 +125,15 @@ test "stub binary verifies argv assembly, JSON snapshot view, and exit status" {
         );
         defer res.deinit(a);
         try testing.expect(res.ok);
-        try testing.expect(std.mem.indexOf(u8, res.stdout, "CREATE TEMP VIEW items AS SELECT unnest(items") != null);
-        try testing.expect(std.mem.indexOf(u8, res.stdout, "SELECT count(*) FROM items") != null);
+
+        const split_idx = std.mem.indexOf(u8, res.stdout, "\nsql=").?;
+        const argv_line = res.stdout[0..split_idx];
+        const sql_body = res.stdout[split_idx + "\nsql=".len ..];
+
+        try testing.expect(std.mem.startsWith(u8, argv_line, "argv=:memory:|-no-init|-no-stdin|-csv|-f|"));
+        try testing.expect(std.mem.indexOf(u8, argv_line, "SELECT") == null);
+        try testing.expect(std.mem.indexOf(u8, sql_body, "CREATE TEMP VIEW items AS SELECT unnest(items") != null);
+        try testing.expect(std.mem.indexOf(u8, sql_body, "SELECT count(*) FROM items") != null);
     }
 
     {
@@ -123,8 +145,147 @@ test "stub binary verifies argv assembly, JSON snapshot view, and exit status" {
         var res = try cli.queryResources(Sample, &items, "SELECT sum(replicas) FROM snapshot", .{ .format = .jsonl });
         defer res.deinit(a);
         try testing.expect(res.ok);
-        try testing.expect(std.mem.indexOf(u8, res.stdout, "|-jsonlines|-c|CREATE TEMP VIEW snapshot") != null);
+
+        const split_idx = std.mem.indexOf(u8, res.stdout, "\nsql=").?;
+        const argv_line = res.stdout[0..split_idx];
+        const sql_body = res.stdout[split_idx + "\nsql=".len ..];
+
+        try testing.expect(std.mem.startsWith(u8, argv_line, "argv=:memory:|-no-init|-no-stdin|-jsonlines|-f|"));
+        try testing.expect(std.mem.indexOf(u8, argv_line, "CREATE TEMP VIEW") == null);
+        try testing.expect(std.mem.indexOf(u8, sql_body, "CREATE TEMP VIEW snapshot") != null);
+        try testing.expect(std.mem.indexOf(u8, sql_body, "SELECT sum(replicas) FROM snapshot") != null);
     }
+}
+
+test "stub exceeding max_output_bytes returns OutputTooLarge" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+
+    var cli = duckdb.DuckDbCli{
+        .allocator = a,
+        .io = testing.io,
+        .binary = null,
+    };
+    defer cli.deinit();
+
+    const dir = try cli.ensureWorkspace();
+    const stub_path = try std.fmt.allocPrint(a, "{s}/duckdb-large-stub", .{dir});
+    defer a.free(stub_path);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = stub_path,
+        .data =
+        \\#!/bin/sh
+        \\printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+        \\exit 0
+        \\
+        ,
+        .flags = .{ .permissions = @fromBackingInt(@intCast(0o700)) },
+    });
+    cli.binary = try a.dupe(u8, stub_path);
+
+    try testing.expectError(
+        duckdb.Error.OutputTooLarge,
+        cli.query("SELECT 1", .{ .max_output_bytes = 16 }),
+    );
+}
+
+test "stub killed by signal frees stdout and stderr once and returns DuckDbFailed" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = testing.allocator;
+
+    var cli = duckdb.DuckDbCli{
+        .allocator = a,
+        .io = testing.io,
+        .binary = null,
+    };
+    defer cli.deinit();
+
+    const dir = try cli.ensureWorkspace();
+    const stub_path = try std.fmt.allocPrint(a, "{s}/duckdb-signal-stub", .{dir});
+    defer a.free(stub_path);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = stub_path,
+        .data =
+        \\#!/bin/sh
+        \\printf 'partial-stdout\n'
+        \\printf 'partial-stderr\n' >&2
+        \\kill -9 $$
+        \\
+        ,
+        .flags = .{ .permissions = @fromBackingInt(@intCast(0o700)) },
+    });
+    cli.binary = try a.dupe(u8, stub_path);
+
+    try testing.expectError(duckdb.Error.DuckDbFailed, cli.query("SELECT 1", .{}));
+}
+
+test "concurrent writeTemp and removeTemp across 4 threads has no workspace or sequence races" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const a = testing.allocator;
+
+    var cli = duckdb.DuckDbCli{
+        .allocator = a,
+        .io = testing.io,
+        .binary = null,
+    };
+    defer cli.deinit();
+
+    const thread_count = 4;
+    const iters_per_thread = 16;
+
+    const Context = struct {
+        cli: *duckdb.DuckDbCli,
+        start: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn worker(ctx: *@This(), thread_id: usize) void {
+            while (!ctx.start.load(.acquire)) {
+                std.Thread.yield() catch {};
+            }
+
+            var write_buf: [32]u8 = undefined;
+            var read_buf: [64]u8 = undefined;
+            var i: usize = 0;
+            while (i < iters_per_thread) : (i += 1) {
+                const payload = std.fmt.bufPrint(&write_buf, "{{\"t\":{d},\"i\":{d}}}", .{ thread_id, i }) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                const path = ctx.cli.writeTemp("concurrent", ".json", payload) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                defer ctx.cli.removeTemp(path);
+
+                const read_back = std.Io.Dir.cwd().readFile(ctx.cli.io, path, &read_buf) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+                if (!std.mem.eql(u8, payload, read_back)) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+
+    var ctx = Context{ .cli = &cli };
+    var threads: [thread_count]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer {
+        ctx.start.store(true, .release);
+        for (threads[0..spawned]) |t| t.join();
+    }
+
+    while (spawned < thread_count) : (spawned += 1) {
+        threads[spawned] = try std.Thread.spawn(.{}, Context.worker, .{ &ctx, spawned });
+    }
+    ctx.start.store(true, .release);
+    for (threads) |t| t.join();
+
+    try testing.expect(!ctx.failed.load(.acquire));
+    try testing.expect(cli.workspace != null);
+    try testing.expectEqual(@as(u32, thread_count * iters_per_thread), cli.sequence);
 }
 
 test "real duckdb binary executes SQL over K8s list JSON when installed" {

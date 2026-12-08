@@ -27,6 +27,12 @@ test "probe: entire klient surface compiles" {
     std.testing.refAllDecls(klient.metrics);
     std.testing.refAllDecls(klient.auth);
     std.testing.refAllDecls(klient.proxy_fallback);
+    std.testing.refAllDecls(klient.duckdb);
+    std.testing.refAllDecls(klient.discovery);
+    std.testing.refAllDecls(klient.protobuf);
+    std.testing.refAllDecls(klient.byte_queue);
+    std.testing.refAllDecls(klient.list_policy);
+    std.testing.refAllDecls(klient.path);
 }
 
 test "probe: generic Informer(T) and Watcher(T) instantiate" {
@@ -120,7 +126,7 @@ test "probe: JSON serialization paths compile on 0.16" {
 }
 
 // Remaining public method bodies not exercised by other tests — force them so any
-// further masked 0.16 breakage fails the build here.
+// further masked 0.16/0.17 breakage fails the build here.
 test "probe: remaining module method bodies compile on 0.16" {
     _ = &klient.metrics.MetricsClient.initFromDiscovery;
     _ = &klient.metrics.MetricsClient.getNodeMetrics;
@@ -128,11 +134,21 @@ test "probe: remaining module method bodies compile on 0.16" {
     _ = &klient.metrics.MetricsClient.getAllPodMetrics;
     _ = &klient.metrics.MetricsClient.getPodMetrics;
     _ = &klient.metrics.MetricsClient.getPodMetricsByName;
+    _ = &klient.exec_credential.ExecConfig.deinit;
     _ = &klient.exec_credential.executeCredentialPlugin;
     _ = &klient.exec_credential.awsEksConfig;
     _ = &klient.exec_credential.azureAksConfig;
+    _ = &klient.exec_credential.oidcConfig;
     _ = &klient.incluster.loadInClusterConfig;
     _ = &klient.incluster.getServiceAccountToken;
     _ = &klient.incluster.getDefaultServer;
     _ = &klient.KubeconfigParser.load;
+    _ = &klient.KubeconfigParser.loadFromPaths;
+    _ = &klient.DuckDbCli.init;
+    _ = &klient.DuckDbCli.deinit;
+    _ = &klient.DuckDbCli.query;
+    _ = &klient.DuckDbCli.queryFile;
+    _ = &klient.DuckDbCli.queryJson;
+    _ = &klient.DuckDbCli.queryK8sListJson;
+    _ = &klient.DuckDbCli.exportJsonToParquet;
 }
