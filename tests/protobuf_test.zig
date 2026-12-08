@@ -206,7 +206,174 @@ test "formatTime matches metav1 RFC 3339 output" {
     try testing.expectEqualStrings("2026-10-26T12:00:00Z", try pb.formatTime(a, 1793016000, 123456789, false));
     try testing.expectEqualStrings("2026-10-26T12:00:00.123456Z", try pb.formatTime(a, 1793016000, 123456789, true));
     try testing.expectEqualStrings("2000-02-29T23:59:59Z", try pb.formatTime(a, 951868799, 0, false));
-    try testing.expectError(error.InvalidTime, pb.formatTime(a, -1, 0, false));
+    try testing.expectEqualStrings("1969-12-31T23:59:59Z", try pb.formatTime(a, -1, 0, false));
+    try testing.expectError(error.InvalidTime, pb.formatTime(a, -62167219201, 0, false));
+    try testing.expectError(error.InvalidTime, pb.formatTime(a, 253402300800, 0, false));
+}
+
+test "parseTime and formatTime round-trip across epochs, leap years, and offsets" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Unix epoch
+    const epoch = try pb.parseTime("1970-01-01T00:00:00Z");
+    try testing.expectEqual(@as(i64, 0), epoch.seconds);
+    try testing.expectEqual(@as(i32, 0), epoch.nanos);
+    try testing.expectEqualStrings("1970-01-01T00:00:00Z", try pb.formatTime(a, epoch.seconds, epoch.nanos, false));
+
+    // Leap day with 9 fractional nanosecond digits
+    const leap = try pb.parseTime("2024-02-29T23:59:59.123456789Z");
+    try testing.expectEqual(@as(i64, 1709251199), leap.seconds);
+    try testing.expectEqual(@as(i32, 123456789), leap.nanos);
+    try testing.expectEqualStrings("2024-02-29T23:59:59Z", try pb.formatTime(a, leap.seconds, leap.nanos, false));
+    try testing.expectEqualStrings("2024-02-29T23:59:59.123456Z", try pb.formatTime(a, leap.seconds, leap.nanos, true));
+    const leap_rt = try pb.parseTime(try pb.formatTime(a, leap.seconds, leap.nanos, true));
+    try testing.expectEqual(leap.seconds, leap_rt.seconds);
+    try testing.expectEqual(@as(i32, 123456000), leap_rt.nanos);
+
+    // Pre-1970 negative timestamp
+    const pre_epoch = try pb.parseTime("1969-12-31T23:59:59Z");
+    try testing.expectEqual(@as(i64, -1), pre_epoch.seconds);
+    try testing.expectEqual(@as(i32, 0), pre_epoch.nanos);
+    try testing.expectEqualStrings("1969-12-31T23:59:59Z", try pb.formatTime(a, pre_epoch.seconds, pre_epoch.nanos, false));
+
+    // Positive and negative timezone offsets (plus lowercase t/z)
+    const plus_tz = try pb.parseTime("2026-10-26T14:30:00.5+02:30");
+    try testing.expectEqual(@as(i64, 1793016000), plus_tz.seconds);
+    try testing.expectEqual(@as(i32, 500000000), plus_tz.nanos);
+    try testing.expectEqualStrings("2026-10-26T12:00:00Z", try pb.formatTime(a, plus_tz.seconds, plus_tz.nanos, false));
+
+    const minus_tz = try pb.parseTime("2026-10-26t07:00:00-05:00");
+    try testing.expectEqual(@as(i64, 1793016000), minus_tz.seconds);
+    try testing.expectEqual(@as(i32, 0), minus_tz.nanos);
+
+    const lower_z = try pb.parseTime("2000-02-29t23:59:59z");
+    try testing.expectEqual(@as(i64, 951868799), lower_z.seconds);
+
+    // Invalid inputs
+    const invalid_cases = [_][]const u8{
+        "",
+        "2026-10-26",
+        "2026-10-26 12:00:00Z",
+        "2023-02-29T00:00:00Z",
+        "1900-02-29T00:00:00Z",
+        "2026-00-01T00:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-04-31T00:00:00Z",
+        "2026-10-00T00:00:00Z",
+        "2026-10-26T24:00:00Z",
+        "2026-10-26T12:60:00Z",
+        "2026-10-26T12:00:61Z",
+        "2026-10-26T12:00:00.Z",
+        "2026-10-26T12:00:00.1234567890Z",
+        "2026-10-26T12:00:00+24:00",
+        "2026-10-26T12:00:00-00:60",
+        "2026-10-26T12:00:00",
+        "0000-01-01T00:00:00+01:00",
+        "9999-12-31T23:59:59-01:00",
+    };
+    for (invalid_cases) |bad| {
+        try testing.expectError(error.InvalidTime, pb.parseTime(bad));
+    }
+}
+
+test "encodeUnknown and decodeUnknownOwned round-trip Pod and Secret" {
+    var decoded = try decodeBody(pod_list_pb);
+    defer decoded.deinit();
+
+    const source_pod = decoded.items[0];
+    const encoded_pod = try pb.encodeUnknown(klient.Pod, testing.allocator, source_pod, .{
+        .api_version = "v1",
+        .kind = "Pod",
+    });
+    defer testing.allocator.free(encoded_pod);
+
+    const parsed_pod = try pb.decodeUnknownOwned(klient.Pod, testing.allocator, encoded_pod);
+    defer parsed_pod.deinit();
+
+    try testing.expectEqualStrings("v1", parsed_pod.value.apiVersion.?);
+    try testing.expectEqualStrings("Pod", parsed_pod.value.kind.?);
+    try testing.expectEqualStrings("web-7d9f8c6b5-x2k4p", parsed_pod.value.metadata.name);
+    try testing.expectEqualStrings("2026-10-26T12:00:00Z", parsed_pod.value.metadata.creationTimestamp.?);
+    try testing.expectEqualStrings("web", parsed_pod.value.metadata.labels.?.object.get("app").?.string);
+    try testing.expectEqual(false, parsed_pod.value.spec.?.hostUsers.?);
+    try testing.expect(parsed_pod.value.spec.?.containers.?[0].env != null);
+    try testing.expect(parsed_pod.value.spec.?.containers.?[0].ports != null);
+    try testing.expectEqualStrings("500m", parsed_pod.value.spec.?.containers.?[0].resources.?.limits.?.object.get("cpu").?.string);
+    try testing.expectEqual(@as(i32, 137), parsed_pod.value.status.?.containerStatuses.?[0].lastState.?.terminated.?.exitCode);
+
+    var expected_pod = source_pod;
+    expected_pod.apiVersion = "v1";
+    expected_pod.kind = "Pod";
+    const want_pod_json = try canonicalPodJsonAlloc(testing.allocator, expected_pod);
+    defer testing.allocator.free(want_pod_json);
+    const got_pod_json = try canonicalPodJsonAlloc(testing.allocator, parsed_pod.value);
+    defer testing.allocator.free(got_pod_json);
+    try testing.expectEqualStrings(want_pod_json, got_pod_json);
+
+    // Re-encoding the decoded Pod yields byte-for-byte identical Unknown wire output
+    const reencoded_pod = try pb.encodeUnknown(klient.Pod, testing.allocator, parsed_pod.value, .{});
+    defer testing.allocator.free(reencoded_pod);
+    try testing.expectEqualSlices(u8, encoded_pod, reencoded_pod);
+
+    // Secret with base64 data map (and inferred kind from schema.kindOf)
+    var secret_data: std.json.ObjectMap = .empty;
+    defer secret_data.deinit(testing.allocator);
+    try secret_data.put(testing.allocator, "api-key", .{ .string = "c3VwZXJzZWNyZXQ=" });
+    try secret_data.put(testing.allocator, "empty", .{ .string = "" });
+
+    const secret: klient.types.Secret = .{
+        .metadata = .{ .name = "my-secret", .namespace = "default" },
+        .data = .{ .object = secret_data },
+        .type = "Opaque",
+    };
+    const encoded_secret = try pb.encodeUnknown(klient.types.Secret, testing.allocator, secret, .{
+        .api_version = "v1",
+    });
+    defer testing.allocator.free(encoded_secret);
+
+    const parsed_secret = try pb.decodeUnknownOwned(klient.types.Secret, testing.allocator, encoded_secret);
+    defer parsed_secret.deinit();
+
+    try testing.expectEqualStrings("v1", parsed_secret.value.apiVersion.?);
+    try testing.expectEqualStrings("Secret", parsed_secret.value.kind.?);
+    try testing.expectEqualStrings("my-secret", parsed_secret.value.metadata.name);
+    try testing.expectEqualStrings("c3VwZXJzZWNyZXQ=", parsed_secret.value.data.?.object.get("api-key").?.string);
+    try testing.expectEqualStrings("", parsed_secret.value.data.?.object.get("empty").?.string);
+
+    // Invalid base64 in Secret.data returns error.InvalidBase64
+    var bad_data: std.json.ObjectMap = .empty;
+    defer bad_data.deinit(testing.allocator);
+    try bad_data.put(testing.allocator, "broken", .{ .string = "%%%invalid%%%" });
+    const bad_secret: klient.types.Secret = .{
+        .metadata = .{ .name = "bad-secret" },
+        .data = .{ .object = bad_data },
+    };
+    try testing.expectError(error.InvalidBase64, pb.encode(klient.types.Secret, testing.allocator, bad_secret));
+}
+
+test "decodeListOwned decodes populated, paged, and empty lists without leaks" {
+    const list = try pb.decodeListOwned(klient.Pod, testing.allocator, pod_list_pb, .{});
+    defer list.deinit();
+
+    try testing.expectEqual(@as(usize, 2), list.value.items.len);
+    try testing.expectEqualStrings("PodList", list.value.kind);
+    try testing.expectEqualStrings("Pod", list.value.items[0].kind.?);
+    try testing.expectEqualStrings("web-7d9f8c6b5-x2k4p", list.value.items[0].metadata.name);
+    if (list.value.apiVersion.len > 0) {
+        try testing.expectEqualStrings(list.value.apiVersion, list.value.items[0].apiVersion.?);
+    }
+
+    const paged = try pb.decodeListOwned(klient.Pod, testing.allocator, page_pb, .{});
+    defer paged.deinit();
+    try testing.expect(paged.value.metadata.@"continue" != null);
+    try testing.expect(paged.value.metadata.resourceVersion != null);
+
+    const empty = try pb.decodeListOwned(klient.Pod, testing.allocator, empty_pb, .{});
+    defer empty.deinit();
+    try testing.expectEqual(@as(usize, 0), empty.value.items.len);
+    try testing.expectEqualStrings("PodList", empty.value.kind);
 }
 
 test "content type and table support checks" {
@@ -287,6 +454,41 @@ test "decode single-pass fast path works for structs with no repeated fields" {
         error.RecursionLimitExceeded,
         pb.decodeFields(Flat, &fields, arena.allocator(), &wire_bytes, &flat, &seen, pb.max_recursion_depth),
     );
+
+    // Non-defaulted and defaulted std.json.Value map fields on uninitialized struct accumulate safely
+    const WithMaps = struct {
+        labels: std.json.Value,
+        annotations: ?std.json.Value = null,
+    };
+    const labels_mf: pb.MessageField = .{
+        .number = 1,
+        .json = "labels",
+        .type = .string,
+        .map = true,
+    };
+    const annotations_mf: pb.MessageField = .{
+        .number = 2,
+        .json = "annotations",
+        .type = .string,
+        .map = true,
+    };
+    const map_fields = [_]pb.Field{
+        .{ .name = "labels", .number = 1, .kind = .{ .json = &labels_mf } },
+        .{ .name = "annotations", .number = 2, .kind = .{ .json = &annotations_mf } },
+    };
+    const map_wire = [_]u8{
+        0x0a, 0x06, 0x0a, 0x01, 'a', 0x12, 0x01, '1',
+        0x0a, 0x06, 0x0a, 0x01, 'b', 0x12, 0x01, '2',
+        0x12, 0x06, 0x0a, 0x01, 'k', 0x12, 0x01, 'v',
+    };
+    var uninit_holder: WithMaps = undefined;
+    var map_seen: std.StaticBitSet(2) = .empty;
+    try pb.decodeFields(WithMaps, &map_fields, arena.allocator(), &map_wire, &uninit_holder, &map_seen, 0);
+    try testing.expect(map_seen.isSet(0));
+    try testing.expect(map_seen.isSet(1));
+    try testing.expectEqualStrings("1", uninit_holder.labels.object.get("a").?.string);
+    try testing.expectEqualStrings("2", uninit_holder.labels.object.get("b").?.string);
+    try testing.expectEqualStrings("v", uninit_holder.annotations.?.object.get("k").?.string);
 }
 
 /// Bytes of item `index` inside a list body, found with the wire reader.
@@ -310,6 +512,49 @@ fn rawField(body: []const u8) ![]const u8 {
 fn rawEnd(body: []const u8) !usize {
     const raw = try rawField(body);
     return @intFromPtr(raw.ptr) - @intFromPtr(body.ptr) + raw.len;
+}
+
+fn canonicalPodJsonAlloc(allocator: std.mem.Allocator, value: anytype) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const text = try std.json.Stringify.valueAlloc(arena, value, .{});
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
+    const sorted = try sortJsonValue(arena, parsed);
+    return std.json.Stringify.valueAlloc(allocator, sorted, .{});
+}
+
+fn sortJsonValue(arena: std.mem.Allocator, v: std.json.Value) !std.json.Value {
+    switch (v) {
+        .object => |o| {
+            const keys = o.keys();
+            const vals = o.values();
+            const indices = try arena.alloc(usize, keys.len);
+            for (indices, 0..) |*slot, idx| slot.* = idx;
+            const SortCtx = struct {
+                keys: []const []const u8,
+                pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+                    return std.mem.order(u8, ctx.keys[a], ctx.keys[b]) == .lt;
+                }
+            };
+            std.mem.sort(usize, indices, SortCtx{ .keys = keys }, SortCtx.lessThan);
+            var out: std.json.ObjectMap = .empty;
+            for (indices) |idx| {
+                if (vals[idx] == .null) continue;
+                try out.put(arena, keys[idx], try sortJsonValue(arena, vals[idx]));
+            }
+            return .{ .object = out };
+        },
+        .array => |a| {
+            var arr: std.json.Array = .init(arena);
+            for (a.items) |elem| {
+                try arr.append(try sortJsonValue(arena, elem));
+            }
+            return .{ .array = arr };
+        },
+        else => return v,
+    }
 }
 
 fn itemOffset(body: []const u8, index: usize) !usize {

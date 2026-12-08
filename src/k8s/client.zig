@@ -3,6 +3,8 @@ const log = std.log.scoped(.klient);
 const retry_mod = @import("retry.zig");
 const tls_mod = @import("tls.zig");
 const path_mod = @import("path.zig");
+const curl_transport = @import("curl_transport.zig");
+const protobuf_mod = @import("protobuf.zig");
 
 /// Controls one callback-scoped streaming GET request.
 pub const StreamGetOptions = struct {
@@ -66,6 +68,8 @@ pub const K8sClient = struct {
     /// `Bearer <token>`, built and validated once by `init` and owned by the client.
     /// Null on a client assembled without `init`; requests then build it from `token`.
     auth_header: ?[]const u8 = null,
+    curl_tls: ?curl_transport.PreparedTls = null,
+    owns_tls_config: bool = false,
 
     /// Structured Kubernetes API error. The strings are allocated with the client's
     /// allocator but owned by whoever captured it — call `deinit` with that same
@@ -153,11 +157,59 @@ pub const K8sClient = struct {
         );
     }
 
+    fn dupeTlsConfig(allocator: std.mem.Allocator, src: tls_mod.TlsConfig) !tls_mod.TlsConfig {
+        var dst: tls_mod.TlsConfig = .{
+            .insecure_skip_verify = src.insecure_skip_verify,
+        };
+        errdefer freeTlsConfig(&dst, allocator);
+        inline for (.{
+            "client_cert_data",
+            "client_key_data",
+            "ca_cert_data",
+            "client_cert_path",
+            "client_key_path",
+            "ca_cert_path",
+            "server_name",
+        }) |name| {
+            if (@field(src, name)) |val| {
+                @field(dst, name) = try allocator.dupe(u8, val);
+            }
+        }
+        return dst;
+    }
+
+    fn freeTlsConfig(cfg: *tls_mod.TlsConfig, allocator: std.mem.Allocator) void {
+        inline for (.{
+            "client_cert_data",
+            "client_key_data",
+            "ca_cert_data",
+            "client_cert_path",
+            "client_key_path",
+            "ca_cert_path",
+            "server_name",
+        }) |name| {
+            if (@field(cfg, name)) |val| {
+                const mutable: []u8 = @constCast(val);
+                std.crypto.secureZero(u8, mutable);
+                allocator.free(mutable);
+            }
+        }
+        cfg.* = .{};
+    }
+
     pub fn init(allocator: std.mem.Allocator, io: std.Io, config: Config) !K8sClient {
         // Validate before allocating anything: the CA bundle rescan below owns heap
         // memory, so bailing out after it would leak the whole system trust store.
-        if (config.tls_config) |tls| try rejectUnsupportedTlsOptions(tls);
+        if (!curl_transport.enabled) {
+            if (config.tls_config) |tls| try rejectUnsupportedTlsOptions(tls);
+        }
         if (config.token) |t| try path_mod.validateBearerToken(t);
+
+        var curl_tls: ?curl_transport.PreparedTls = if (curl_transport.enabled)
+            (if (config.tls_config) |tls| try curl_transport.PreparedTls.init(allocator, io, tls) else null)
+        else
+            null;
+        errdefer if (curl_tls) |*ct| ct.deinit(allocator, io);
 
         var http_client = std.http.Client{
             .allocator = allocator,
@@ -167,26 +219,36 @@ pub const K8sClient = struct {
         // Every failure path past this point must release the bundle.
         errdefer http_client.deinit();
 
-        const custom_ca = if (config.tls_config) |tls|
-            tls.ca_cert_data != null or tls.ca_cert_path != null
-        else
-            false;
-
-        // A supplied cluster CA replaces the system roots rather than joining them.
-        // Otherwise rescan upfront so the first HTTPS request doesn't silently fail
-        // on platforms with non-standard CA paths (macOS). Either way, setting `now`
-        // is what stops std.http.Client from rescanning lazily on first use.
         const now = std.Io.Timestamp.now(io, .real);
-        if (!custom_ca) http_client.ca_bundle.rescan(allocator, io, now) catch {};
-        http_client.now = now;
+        if (!curl_transport.enabled) {
+            const custom_ca = if (config.tls_config) |tls|
+                tls.ca_cert_data != null or tls.ca_cert_path != null
+            else
+                false;
 
-        if (config.tls_config) |tls| {
-            if (tls.ca_cert_data) |ca_pem| {
-                try tls_mod.addCaCertData(&http_client, allocator, io, now, ca_pem);
-            } else if (tls.ca_cert_path) |ca_path| {
-                try http_client.ca_bundle.addCertsFromFilePathAbsolute(allocator, io, now, ca_path);
+            // A supplied cluster CA replaces the system roots rather than joining them.
+            // Otherwise rescan upfront so the first HTTPS request doesn't silently fail
+            // on platforms with non-standard CA paths (macOS). Either way, setting `now`
+            // is what stops std.http.Client from rescanning lazily on first use.
+            if (!custom_ca) http_client.ca_bundle.rescan(allocator, io, now) catch {};
+            http_client.now = now;
+
+            if (config.tls_config) |tls| {
+                if (tls.ca_cert_data) |ca_pem| {
+                    try tls_mod.addCaCertData(&http_client, allocator, io, now, ca_pem);
+                } else if (tls.ca_cert_path) |ca_path| {
+                    try http_client.ca_bundle.addCertsFromFilePathAbsolute(allocator, io, now, ca_path);
+                }
             }
+        } else {
+            http_client.now = now;
         }
+
+        var owned_tls: ?tls_mod.TlsConfig = if (config.tls_config) |tls|
+            try dupeTlsConfig(allocator, tls)
+        else
+            null;
+        errdefer if (owned_tls) |*t| freeTlsConfig(t, allocator);
 
         const api_server = try allocator.dupe(u8, config.server);
         errdefer allocator.free(api_server);
@@ -205,7 +267,9 @@ pub const K8sClient = struct {
             .namespace = namespace,
             .http_client = http_client,
             .retry_config = config.retry_config orelse retry_mod.defaultConfig,
-            .tls_config = config.tls_config,
+            .tls_config = owned_tls,
+            .owns_tls_config = owned_tls != null,
+            .curl_tls = curl_tls,
             .max_response_size = config.max_response_size,
         };
     }
@@ -215,6 +279,10 @@ pub const K8sClient = struct {
         if (self.token) |t| self.allocator.free(t);
         if (self.auth_header) |h| self.allocator.free(h);
         self.allocator.free(self.namespace);
+        if (self.owns_tls_config) {
+            if (self.tls_config) |*t| freeTlsConfig(t, self.allocator);
+        }
+        if (self.curl_tls) |*ct| ct.deinit(self.allocator, self.io);
         self.destroyHttpClient();
     }
 
@@ -222,6 +290,83 @@ pub const K8sClient = struct {
         const v = obj.get(key) orelse return null;
         if (v != .string) return null;
         return self.allocator.dupe(u8, v.string) catch null;
+    }
+
+    /// Parse a Kubernetes `runtime.Unknown` + `metav1.Status` Protobuf error body.
+    fn parseStatusProtobuf(self: *K8sClient, body: []const u8, fallback_code: i64) ?ApiError {
+        if (!std.mem.startsWith(u8, body, protobuf_mod.magic)) return null;
+        var outer = protobuf_mod.Wire{ .bytes = body[protobuf_mod.magic.len..] };
+        var raw_status: ?[]const u8 = null;
+        while (!outer.atEnd()) {
+            const t = outer.tag() catch return null;
+            if (t.number == 2 and t.wire == .len) {
+                raw_status = outer.lenPrefixed() catch return null;
+            } else {
+                outer.skip(t.wire) catch return null;
+            }
+        }
+        const raw = raw_status orelse return null;
+
+        var inner = protobuf_mod.Wire{ .bytes = raw };
+        var status_slice: ?[]const u8 = null;
+        var message_slice: ?[]const u8 = null;
+        var reason_slice: ?[]const u8 = null;
+        var parsed_code: ?i64 = null;
+
+        while (!inner.atEnd()) {
+            const t = inner.tag() catch return null;
+            switch (t.number) {
+                2 => if (t.wire == .len) {
+                    const s = inner.lenPrefixed() catch return null;
+                    if (s.len > 0) status_slice = s;
+                } else {
+                    inner.skip(t.wire) catch return null;
+                },
+                3 => if (t.wire == .len) {
+                    const s = inner.lenPrefixed() catch return null;
+                    if (s.len > 0) message_slice = s;
+                } else {
+                    inner.skip(t.wire) catch return null;
+                },
+                4 => if (t.wire == .len) {
+                    const s = inner.lenPrefixed() catch return null;
+                    if (s.len > 0) reason_slice = s;
+                } else {
+                    inner.skip(t.wire) catch return null;
+                },
+                6 => if (t.wire == .varint) {
+                    const v = inner.varint() catch return null;
+                    const code_i32: i32 = @bitCast(@as(u32, @truncate(v)));
+                    if (code_i32 > 0) parsed_code = code_i32;
+                } else {
+                    inner.skip(t.wire) catch return null;
+                },
+                else => inner.skip(t.wire) catch return null,
+            }
+        }
+
+        var result: ApiError = .{
+            .code = parsed_code orelse fallback_code,
+        };
+        if (status_slice) |s| {
+            result.status = self.allocator.dupe(u8, s) catch {
+                result.deinit(self.allocator);
+                return null;
+            };
+        }
+        if (message_slice) |s| {
+            result.message = self.allocator.dupe(u8, s) catch {
+                result.deinit(self.allocator);
+                return null;
+            };
+        }
+        if (reason_slice) |s| {
+            result.reason = self.allocator.dupe(u8, s) catch {
+                result.deinit(self.allocator);
+                return null;
+            };
+        }
+        return result;
     }
 
     /// Best-effort parse of a Kubernetes `Status` error body. Returns null when the
@@ -584,7 +729,8 @@ pub const K8sClient = struct {
         const resolved = try base_uri.resolveInPlace(location.len, &remaining);
         const next_url = try std.fmt.allocPrint(self.allocator, "{f}", .{resolved});
         errdefer self.allocator.free(next_url);
-        if (next_url.len > max_request_url_bytes) return error.HttpRedirectLocationOversize;
+        try path_mod.validateRequestUrl(next_url);
+        if (next_url.len > max_request_url_bytes) return error.RequestUrlTooLong;
         return next_url;
     }
 
@@ -602,6 +748,7 @@ pub const K8sClient = struct {
     fn sameOrigin(base_url: []const u8, candidate_url: []const u8) !bool {
         const base_uri = try std.Uri.parse(base_url);
         const candidate_uri = try std.Uri.parse(candidate_url);
+        if (candidate_uri.user != null or candidate_uri.password != null) return false;
         if (!std.ascii.eqlIgnoreCase(base_uri.scheme, candidate_uri.scheme)) return false;
         if (effectivePort(base_uri) != effectivePort(candidate_uri)) return false;
 
@@ -656,7 +803,47 @@ pub const K8sClient = struct {
 
         while (true) {
             var next_url: ?[]u8 = null;
-            {
+            if (curl_transport.enabled and std.ascii.startsWithIgnoreCase(current_url, "https://")) {
+                const is_same_origin = try sameOrigin(self.api_server, current_url);
+                const outcome = try curl_transport.requestScoped(
+                    self.allocator,
+                    io,
+                    current_method,
+                    current_url,
+                    current_body,
+                    format.content_type,
+                    format.accept,
+                    auth_value,
+                    options.accept_compression,
+                    options.max_header_bytes,
+                    if (self.curl_tls) |*ct| ct else null,
+                    is_same_origin,
+                    context,
+                    callback,
+                );
+                switch (outcome) {
+                    .handled => return,
+                    .redirect => |redir| {
+                        defer if (redir.location) |loc| self.allocator.free(loc);
+                        if (redirects_remaining == 0) return error.TooManyHttpRedirects;
+                        const location = redir.location orelse
+                            return error.HttpRedirectLocationMissing;
+
+                        const changes_to_get = redir.status == .see_other or
+                            ((redir.status == .moved_permanently or
+                                redir.status == .found) and current_method == .POST);
+                        if (!changes_to_get and current_body != null)
+                            return error.RedirectRequiresResend;
+
+                        next_url = try self.resolveRedirect(current_url, location);
+                        redirects_remaining -= 1;
+                        if (changes_to_get) {
+                            current_method = .GET;
+                            current_body = null;
+                        }
+                    },
+                }
+            } else {
                 const uri = try std.Uri.parse(current_url);
                 var headers = std.http.Client.Request.Headers{
                     .authorization = .omit,
@@ -808,7 +995,11 @@ pub const K8sClient = struct {
             };
 
             if (context.err_out) |out| {
-                if (self.parseStatusJson(error_buffer.items, http_code)) |detail| out.* = detail;
+                if (self.parseStatusProtobuf(error_buffer.items, http_code) orelse
+                    self.parseStatusJson(error_buffer.items, http_code)) |detail|
+                {
+                    out.* = detail;
+                }
             }
             return error.K8sApiError;
         }

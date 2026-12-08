@@ -5,6 +5,8 @@ const list_opts = @import("list_options.zig");
 const apply_mod = @import("apply.zig");
 const delete_opts = @import("delete_options.zig");
 const registry = @import("resource_registry.zig");
+const protobuf = @import("protobuf.zig");
+const protobuf_schema = @import("protobuf_schema.zig");
 const QueryWriter = @import("query.zig").QueryWriter;
 const validatePathSegment = @import("path.zig").validatePathSegment;
 
@@ -20,6 +22,8 @@ pub fn ResourceClient(comptime T: type) type {
         api_path: []const u8, // e.g., "/api/v1" or "/apis/apps/v1"
         resource: []const u8, // e.g., "pods", "deployments"
         is_cluster_scoped: bool = false,
+        api_version: []const u8 = "",
+        kind: []const u8 = "",
 
         /// Optional caller-owned storage for the Kubernetes `Status` behind an
         /// `error.K8sApiError`. Left null, failures carry no detail.
@@ -54,6 +58,8 @@ pub fn ResourceClient(comptime T: type) type {
                 .api_path = meta.api_path,
                 .resource = meta.resource_name,
                 .is_cluster_scoped = meta.scope == .cluster,
+                .api_version = comptime meta.apiVersion(),
+                .kind = meta.kind,
             };
         }
 
@@ -82,6 +88,37 @@ pub fn ResourceClient(comptime T: type) type {
                 return self.client.requestCapturingWithContentType(method, path, body, content_type, sink);
             }
             return self.client.requestWithContentType(method, path, body, content_type);
+        }
+
+        fn sendProtobuf(
+            self: Self,
+            method: std.http.Method,
+            path: []const u8,
+            body: ?[]const u8,
+        ) ![]u8 {
+            if (self.error_sink) |sink| {
+                return self.client.requestWithProtobufCapturing(method, path, body, sink);
+            }
+            return self.client.requestWithProtobuf(method, path, body);
+        }
+
+        fn effectiveTypeMeta(self: Self) protobuf.TypeMeta {
+            const api_ver: []const u8 = if (self.api_version.len > 0)
+                self.api_version
+            else if (std.mem.eql(u8, self.api_path, "/api/v1"))
+                "v1"
+            else if (std.mem.startsWith(u8, self.api_path, "/apis/"))
+                self.api_path["/apis/".len..]
+            else
+                "";
+            const k: []const u8 = if (self.kind.len > 0)
+                self.kind
+            else
+                comptime (protobuf_schema.kindOf(T) orelse "");
+            return .{
+                .api_version = if (api_ver.len > 0) api_ver else null,
+                .kind = if (k.len > 0) k else null,
+            };
         }
 
         /// Serialize a Zig value to a JSON byte slice. Caller must free the result.
@@ -493,6 +530,196 @@ pub fn ResourceClient(comptime T: type) type {
             defer allocator.free(body);
 
             return parseResponse(T, allocator, body);
+        }
+
+        // --- Protobuf operations (`application/vnd.kubernetes.protobuf`) ---
+
+        fn listFromProtobuf(
+            self: Self,
+            base_path: []const u8,
+            options: list_opts.ListOptions,
+        ) !protobuf.Parsed(types.List(T)) {
+            if (comptime !protobuf.supports(T)) {
+                return error.ProtobufUnsupportedType;
+            } else {
+                const allocator = self.client.allocator;
+
+                const qs = try options.buildQueryString(allocator);
+                defer allocator.free(qs);
+
+                const path = try appendQueryString(allocator, base_path, qs);
+                defer allocator.free(path);
+
+                const body = try self.sendProtobuf(.GET, path, null);
+                defer allocator.free(body);
+
+                return protobuf.decodeListOwned(T, allocator, body, .{});
+            }
+        }
+
+        /// Get a specific resource by name using Kubernetes Protobuf wire encoding.
+        /// NOTE: Caller must call deinit() on the returned Parsed object.
+        pub fn getProtobuf(self: Self, name: []const u8, namespace: ?[]const u8) !protobuf.Parsed(T) {
+            if (comptime !protobuf.supports(T)) {
+                return error.ProtobufUnsupportedType;
+            } else {
+                const allocator = self.client.allocator;
+                const path = try self.buildResourcePath(name, namespace);
+                defer allocator.free(path);
+
+                const body = try self.sendProtobuf(.GET, path, null);
+                defer allocator.free(body);
+
+                return protobuf.decodeUnknownOwned(T, allocator, body);
+            }
+        }
+
+        /// List resources in a namespace (or cluster-wide for cluster-scoped resources) using Protobuf.
+        /// NOTE: Caller must call deinit() on the returned Parsed object.
+        pub fn listProtobuf(self: Self, namespace: ?[]const u8) !protobuf.Parsed(types.List(T)) {
+            if (comptime !protobuf.supports(T)) {
+                return error.ProtobufUnsupportedType;
+            } else {
+                return self.listWithOptionsProtobuf(namespace, .{});
+            }
+        }
+
+        /// List resources with options using Protobuf.
+        /// NOTE: Caller must call deinit() on the returned Parsed object.
+        pub fn listWithOptionsProtobuf(self: Self, namespace: ?[]const u8, options: list_opts.ListOptions) !protobuf.Parsed(types.List(T)) {
+            if (comptime !protobuf.supports(T)) {
+                return error.ProtobufUnsupportedType;
+            } else {
+                const base_path = try self.buildCollectionPath(namespace);
+                defer self.client.allocator.free(base_path);
+                return self.listFromProtobuf(base_path, options);
+            }
+        }
+
+        /// List all resources across all namespaces using Protobuf.
+        /// NOTE: Caller must call deinit() on the returned Parsed object.
+        pub fn listAllProtobuf(self: Self) !protobuf.Parsed(types.List(T)) {
+            if (comptime !protobuf.supports(T)) {
+                return error.ProtobufUnsupportedType;
+            } else {
+                return self.listAllWithOptionsProtobuf(.{});
+            }
+        }
+
+        /// List all resources across all namespaces with options using Protobuf.
+        /// NOTE: Caller must call deinit() on the returned Parsed object.
+        pub fn listAllWithOptionsProtobuf(self: Self, options: list_opts.ListOptions) !protobuf.Parsed(types.List(T)) {
+            if (comptime !protobuf.supports(T)) {
+                return error.ProtobufUnsupportedType;
+            } else {
+                const base_path = try self.buildAllNamespacesPath();
+                defer self.client.allocator.free(base_path);
+                return self.listFromProtobuf(base_path, options);
+            }
+        }
+
+        /// Create a new resource using Kubernetes Protobuf wire encoding.
+        /// NOTE: Caller must call deinit() on the returned Parsed object.
+        pub fn createProtobuf(self: Self, resource: T, namespace: ?[]const u8) !protobuf.Parsed(T) {
+            if (comptime !protobuf.supports(T)) {
+                return error.ProtobufUnsupportedType;
+            } else {
+                const allocator = self.client.allocator;
+                const path = try self.buildCollectionPath(namespace);
+                defer allocator.free(path);
+
+                const pb_body = try protobuf.encodeUnknown(T, allocator, resource, self.effectiveTypeMeta());
+                defer allocator.free(pb_body);
+
+                const body = try self.sendProtobuf(.POST, path, pb_body);
+                defer allocator.free(body);
+
+                return protobuf.decodeUnknownOwned(T, allocator, body);
+            }
+        }
+
+        /// Create a new resource with options using Kubernetes Protobuf wire encoding.
+        /// NOTE: Caller must call deinit() on the returned Parsed object.
+        pub fn createWithOptionsProtobuf(
+            self: Self,
+            resource: T,
+            namespace: ?[]const u8,
+            options: delete_opts.CreateOptions,
+        ) !protobuf.Parsed(T) {
+            if (comptime !protobuf.supports(T)) {
+                return error.ProtobufUnsupportedType;
+            } else {
+                const allocator = self.client.allocator;
+
+                const base_path = try self.buildCollectionPath(namespace);
+                defer allocator.free(base_path);
+
+                const qs = try options.buildQueryString(allocator);
+                defer allocator.free(qs);
+
+                const path = try appendQueryString(allocator, base_path, qs);
+                defer allocator.free(path);
+
+                const pb_body = try protobuf.encodeUnknown(T, allocator, resource, self.effectiveTypeMeta());
+                defer allocator.free(pb_body);
+
+                const body = try self.sendProtobuf(.POST, path, pb_body);
+                defer allocator.free(body);
+
+                return protobuf.decodeUnknownOwned(T, allocator, body);
+            }
+        }
+
+        /// Update an existing resource using Kubernetes Protobuf wire encoding.
+        /// NOTE: Caller must call deinit() on the returned Parsed object.
+        pub fn updateProtobuf(self: Self, resource: T, namespace: ?[]const u8) !protobuf.Parsed(T) {
+            if (comptime !protobuf.supports(T)) {
+                return error.ProtobufUnsupportedType;
+            } else {
+                const allocator = self.client.allocator;
+                const path = try self.buildResourcePath(resource.metadata.name, namespace);
+                defer allocator.free(path);
+
+                const pb_body = try protobuf.encodeUnknown(T, allocator, resource, self.effectiveTypeMeta());
+                defer allocator.free(pb_body);
+
+                const body = try self.sendProtobuf(.PUT, path, pb_body);
+                defer allocator.free(body);
+
+                return protobuf.decodeUnknownOwned(T, allocator, body);
+            }
+        }
+
+        /// Update an existing resource with options using Kubernetes Protobuf wire encoding.
+        /// NOTE: Caller must call deinit() on the returned Parsed object.
+        pub fn updateWithOptionsProtobuf(
+            self: Self,
+            resource: T,
+            namespace: ?[]const u8,
+            options: delete_opts.UpdateOptions,
+        ) !protobuf.Parsed(T) {
+            if (comptime !protobuf.supports(T)) {
+                return error.ProtobufUnsupportedType;
+            } else {
+                const allocator = self.client.allocator;
+
+                const base_path = try self.buildResourcePath(resource.metadata.name, namespace);
+                defer allocator.free(base_path);
+
+                const qs = try options.buildQueryString(allocator);
+                defer allocator.free(qs);
+
+                const path = try appendQueryString(allocator, base_path, qs);
+                defer allocator.free(path);
+
+                const pb_body = try protobuf.encodeUnknown(T, allocator, resource, self.effectiveTypeMeta());
+                defer allocator.free(pb_body);
+
+                const body = try self.sendProtobuf(.PUT, path, pb_body);
+                defer allocator.free(body);
+
+                return protobuf.decodeUnknownOwned(T, allocator, body);
+            }
         }
     };
 }

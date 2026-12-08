@@ -3,6 +3,11 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const with_h2 = b.option(bool, "h2", "Fetch and build the libcurl/nghttp2/mbedTLS/zlib sources (default: false)") orelse false;
+    const curl_artifacts: ?CurlArtifacts = if (with_h2) buildLibcurl(b, target, optimize) else null;
+
+    const klient_options = b.addOptions();
+    klient_options.addOption(bool, "enable_curl", with_h2);
 
     // YAML parsing for kubeconfig (sakakibara/yaml-zig)
     const yaml = b.dependency("yaml", .{
@@ -21,6 +26,11 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     klient_module.addImport("yaml", yaml.module("yaml"));
+    klient_module.addOptions("klient_options", klient_options);
+    if (curl_artifacts) |c| {
+        klient_module.addImport("curl_c", c.bindings);
+        klient_module.linkLibrary(c.lib);
+    }
 
     // === Unit Tests (data-driven — each entry generates a test step) ===
 
@@ -182,10 +192,10 @@ pub fn build(b: *std.Build) void {
     }
 
     // === libcurl with HTTP/2 (nghttp2) over mbedTLS, built from pinned sources ===
-    const with_h2 = b.option(bool, "h2", "Fetch and build the libcurl/nghttp2/mbedTLS/zlib sources (default: false)") orelse false;
     const c_deps_step = b.step("build-c-deps", "Build static libcurl, nghttp2, mbedTLS and zlib for -Dtarget (needs -Dh2)");
     const list_unit_step = b.step("test-list-client-unit", "Run ListClient loopback tests (needs -Dh2; no cluster)");
     const fixture_step = b.step("test-list-client", "Run ListClient against the scripted HTTP/2 fixture (needs -Dh2 and Python; no cluster)");
+    const mtls_step = b.step("test-mtls", "Run mTLS transport and typed Protobuf integration tests (needs -Dh2 and Python; no cluster)");
     const spike_step = b.step("h2-spike", "One HTTP/2 GET to the current kubeconfig context through libcurl (needs -Dh2; read-only)");
     if (!with_h2) {
         const fail = b.addFail("this step needs -Dh2=true");
@@ -193,7 +203,8 @@ pub fn build(b: *std.Build) void {
         spike_step.dependOn(&fail.step);
         list_unit_step.dependOn(&fail.step);
         fixture_step.dependOn(&fail.step);
-    } else if (buildLibcurl(b, target, optimize)) |c| {
+        mtls_step.dependOn(&fail.step);
+    } else if (curl_artifacts) |c| {
         c_deps_step.dependOn(&b.addInstallArtifact(c.lib, .{}).step);
 
         const spike_module = b.createModule(.{
@@ -206,23 +217,23 @@ pub fn build(b: *std.Build) void {
         spike_module.addImport("curl_c", c.bindings);
         spike_module.linkLibrary(c.lib);
 
-        const list_module = b.addModule("klient-list", .{
+        const list_client_module = b.addModule("klient-list", .{
             .root_source_file = b.path("src/k8s/list_client.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         });
-        list_module.addImport("klient", klient_module);
-        list_module.addImport("curl_c", c.bindings);
-        list_module.linkLibrary(c.lib);
-        spike_module.addImport("klient-list", list_module);
+        list_client_module.addImport("klient", klient_module);
+        list_client_module.addImport("curl_c", c.bindings);
+        list_client_module.linkLibrary(c.lib);
+        spike_module.addImport("klient-list", list_client_module);
 
         const spike = b.addExecutable(.{ .name = "test-h2-spike", .root_module = spike_module });
         c_deps_step.dependOn(&b.addInstallArtifact(spike, .{}).step);
         const run_spike = b.addRunArtifact(spike);
         run_spike.addPassthruArgs();
         spike_step.dependOn(&run_spike.step);
-        const list_unit = b.addTest(.{ .name = "test-list-client-unit", .root_module = list_module });
+        const list_unit = b.addTest(.{ .name = "test-list-client-unit", .root_module = list_client_module });
         list_unit_step.dependOn(&b.addRunArtifact(list_unit).step);
 
         const fixture_module = b.createModule(.{
@@ -232,7 +243,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         });
         fixture_module.addImport("klient", klient_module);
-        fixture_module.addImport("klient-list", list_module);
+        fixture_module.addImport("klient-list", list_client_module);
         fixture_module.linkLibrary(c.lib);
         const run_fixture = b.addRunArtifact(b.addTest(.{ .name = "test-list-client", .root_module = fixture_module }));
         const venv_python = ".zig-cache/fixture-venv/bin/python3";
@@ -242,6 +253,17 @@ pub fn build(b: *std.Build) void {
         run_fixture.step.dependOn(&pip_step.step);
         run_fixture.setEnvironmentVariable("LIST_FIXTURE_PYTHON", venv_python);
         fixture_step.dependOn(&run_fixture.step);
+
+        const mtls_module = b.createModule(.{
+            .root_source_file = b.path("tests/mtls_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        mtls_module.addImport("klient", klient_module);
+        mtls_module.linkLibrary(c.lib);
+        const run_mtls = b.addRunArtifact(b.addTest(.{ .name = "test-mtls", .root_module = mtls_module }));
+        mtls_step.dependOn(&run_mtls.step);
     }
 
     // === Protobuf schema and fixtures (needs Go; reads k8s.io/api) ===
@@ -268,14 +290,14 @@ pub fn build(b: *std.Build) void {
     docs_step.dependOn(&install_docs.step);
 }
 
-const Libcurl = struct {
+const CurlArtifacts = struct {
     lib: *std.Build.Step.Compile,
     bindings: *std.Build.Module,
 };
 
 /// Returns null until the lazy C dependencies are fetched; the build runner
 /// fetches them and re-runs `build`.
-fn buildLibcurl(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) ?Libcurl {
+fn buildLibcurl(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) ?CurlArtifacts {
     const curl_dep = b.lazyDependency("curl", .{});
     const nghttp2_dep = b.lazyDependency("nghttp2", .{});
     const mbedtls_dep = b.lazyDependency("mbedtls", .{});
@@ -301,12 +323,19 @@ fn buildLibcurl(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     return .{ .lib = curl, .bindings = translate.createModule() };
 }
 
-// Export a standalone module for callers constructing it directly via build.zig
-pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+pub fn moduleWithOptions(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    enable_curl: bool,
+) *std.Build.Module {
     const yaml = b.dependency("yaml", .{
         .target = target,
         .optimize = optimize,
     });
+    const opts = b.addOptions();
+    opts.addOption(bool, "enable_curl", enable_curl);
+
     const mod = b.createModule(.{
         .root_source_file = b.path("src/klient.zig"),
         .target = target,
@@ -314,5 +343,17 @@ pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         .link_libc = true,
     });
     mod.addImport("yaml", yaml.module("yaml"));
+    mod.addOptions("klient_options", opts);
+    if (enable_curl) {
+        if (buildLibcurl(b, target, optimize)) |c| {
+            mod.addImport("curl_c", c.bindings);
+            mod.linkLibrary(c.lib);
+        }
+    }
     return mod;
+}
+
+// Export a standalone module for callers constructing it directly via build.zig
+pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    return moduleWithOptions(b, target, optimize, false);
 }

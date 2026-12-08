@@ -98,3 +98,7 @@ jobs:
         run: zig build build-integration-tests
       - name: ListClient HTTP/2 unit tests (-Dh2=true)
         run: zig build test-list-client-unit -Dh2=true
+      - name: Unit tests (-Dh2=true)
+        run: HOME="$RUNNER_TEMP/empty-home" KUBECONFIG="" zig build test -Dh2=true --summary all
+      - name: mTLS transport & Protobuf integration tests (-Dh2=true)
+        run: zig build test-mtls -Dh2=true --summary all

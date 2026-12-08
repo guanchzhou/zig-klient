@@ -21,6 +21,17 @@ pub fn lookup(comptime T: type) ?[]const Field {
     return comptime if (rootMessage(T)) |message| project(T, message) else null;
 }
 
+pub fn kindOf(comptime T: type) ?[]const u8 {
+    inline for (generated.roots) |root| {
+        if (@field(types, root[0]) == T) return root[0];
+    }
+    return null;
+}
+
+pub fn messageOf(comptime T: type) ?*const Message {
+    return rootMessage(T);
+}
+
 fn rootMessage(comptime T: type) ?*const Message {
     inline for (generated.roots) |root| {
         if (@field(types, root[0]) == T) return root[1];

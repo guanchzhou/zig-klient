@@ -53,27 +53,6 @@ pub const Error = error{
     CurlFailed,
 };
 
-var curl_global_state: std.atomic.Value(u8) = .init(0);
-
-fn ensureCurlGlobalInit() !void {
-    while (true) {
-        switch (curl_global_state.load(.acquire)) {
-            2 => return,
-            0 => {
-                if (curl_global_state.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) {
-                    if (c.curl_global_init(c.CURL_GLOBAL_DEFAULT) != c.CURLE_OK) {
-                        curl_global_state.store(0, .release);
-                        return error.CurlInitFailed;
-                    }
-                    curl_global_state.store(2, .release);
-                    return;
-                }
-            },
-            else => std.atomic.spinLoopHint(),
-        }
-    }
-}
-
 fn validateServer(server: []const u8) error{InvalidApiServer}!void {
     if (!std.mem.startsWith(u8, server, "https://")) return error.InvalidApiServer;
 }
@@ -108,7 +87,7 @@ pub const ListClient = struct {
 
     pub fn init(gpa: std.mem.Allocator, io: Io, credentials: Credentials, options: Options) !*ListClient {
         try validateServer(credentials.server);
-        try ensureCurlGlobalInit();
+        try klient.curl_transport.ensureGlobalInit();
         const self = try gpa.create(ListClient);
         errdefer gpa.destroy(self);
         var owned = try OwnedCredentials.dupe(gpa, credentials);
@@ -644,6 +623,7 @@ const StagedKey = struct {
         defer file.close(io);
         errdefer Io.Dir.deleteFileAbsolute(io, path) catch {};
         var buffer: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buffer);
         var writer = file.writerStreaming(io, &buffer);
         try writer.interface.writeAll(pem);
         try writer.flush();

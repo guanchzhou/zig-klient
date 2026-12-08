@@ -1,41 +1,35 @@
 # zig-klient
 
-A Kubernetes client library for **Zig** — 73 resource types across 19 API groups with full CRUD, current through **Kubernetes 1.37**. Native WebSocket support for Pod `exec`/`attach`/`port-forward` and raw Kubernetes Protobuf request transport.
+A Kubernetes client library for **Zig** — 73 resource types across 19 API groups with full CRUD, current through **Kubernetes 1.37**. Supports both JSON and typed Kubernetes Protobuf serialization, WebSocket Pod `exec`/`attach`/`port-forward`, and optional `-Dh2=true` mTLS + HTTP/2 transport.
 
 |              |                                                                                       |
 | ------------ | ------------------------------------------------------------------------------------- |
 | **Build**    | Zig 0.17.0                                                                            |
 | **Coverage** | 73 resource types / 19 API groups, current through K8s 1.37                            |
-| **Tested**   | Live CRUD on **K8s 1.37.0** (`DeviceTaintRule`, `ClusterTrustBundle`, `StorageVersionMigration` v1) and on **1.36.1** (`MutatingAdmissionPolicy`), both via `kubectl proxy` |
-| **Deps**     | [yaml-zig](https://github.com/sakakibara/yaml-zig)                                    |
+| **Tested**   | Live CRUD on **K8s 1.37.0** (`DeviceTaintRule`, `ClusterTrustBundle`, `StorageVersionMigration` v1) and on **1.36.1** (`MutatingAdmissionPolicy`), plus full mTLS + Protobuf CRUD |
+| **Deps**     | [yaml-zig](https://github.com/sakakibara/yaml-zig) (default pure-Zig build); optional pinned static `libcurl` + `mbedTLS` + `nghttp2` + `zlib` with `-Dh2=true` |
 | **License**  | MIT                                                                                    |
 
 **Contents:** [Features](#features) · [Installation](#installation) · [Quick Start](#quick-start) · [Resource Operations](#resource-operations) · [Testing](#testing) · [Architecture](#architecture) · [Requirements](#requirements) · [Roadmap](#roadmap)
 
-> **Connecting & TLS — read this first.** Direct HTTPS does not work against a normal
-> Kubernetes API server. `std.crypto.tls.Client` has no handling for the
-> `certificate_request` handshake message ([ziglang/zig#19521](https://github.com/ziglang/zig/issues/19521)),
-> re-checked on Zig **0.17.0**. An API server sends one whenever
-> it is started with `--client-ca-file` — the default for every distribution, managed or
-> not. The handshake aborts with `TlsUnexpectedMessage`, which `std.http.Client` reports
-> as `error.TlsInitializationFailed`. This is not caused by self-signed certificates and
-> supplying a CA does not avoid it.
+> **Connecting & TLS — two build modes.**
 >
-> **Connect through `kubectl proxy`**, which is what the integration tests do:
->
-> ```bash
-> kubectl proxy --port=8001 &
-> ```
-> ```zig
-> var client = try klient.K8sClient.init(allocator, io, .{ .server = "http://127.0.0.1:8001" });
-> ```
->
-> or call `connectWithFallback()` to find a running proxy automatically.
->
-> Custom CA certificates (`tls_config.ca_cert_data` / `ca_cert_path`) are wired into the
-> trust store and work as documented — they simply are not sufficient on their own.
-> Client certificates, `insecure_skip_verify` and `server_name` cannot be honoured at
-> all; passing them now fails fast from `K8sClient.init` rather than being ignored.
+> - **Full mTLS & direct HTTPS (`-Dh2=true`):** Building with `-Dh2=true` (or calling
+>   `klient.moduleWithOptions(b, target, optimize, true)` from downstream `build.zig`)
+>   compiles the pinned static `libcurl + mbedTLS + nghttp2 + zlib` stack once and
+>   enables client certificates (`client_cert_data`/`client_key_data` or
+>   `client_cert_path`/`client_key_path`), `server_name` SNI + SAN verification override,
+>   and `insecure_skip_verify` across `K8sClient`, `WebSocketClient` (`initWithTls`),
+>   and `ListClient`.
+> - **Default pure-Zig build (`-Dh2=false`, zero C dependencies):** Uses Zig's standard
+>   library HTTP/TLS stack and depends only on `yaml-zig`. Because Zig `0.17`
+>   `std.crypto.tls.Client` still lacks `CertificateRequest` handling
+>   ([ziglang/zig#19521](https://github.com/ziglang/zig/issues/19521)), direct HTTPS
+>   against API servers started with `--client-ca-file` will fail the TLS handshake; use
+>   bearer-token/exec-credential endpoints that do not request client certs, connect via
+>   `kubectl proxy` / `connectWithFallback()`, or enable `-Dh2=true`. Passing client
+>   certificates, `server_name`, or `insecure_skip_verify` without `-Dh2=true` fails fast
+>   from `K8sClient.init` rather than being silently ignored.
 
 ## Features
 
@@ -117,13 +111,12 @@ StorageVersionMigration
 - **Gateway API**: GatewayClass, Gateway, HTTPRoute, GRPCRoute, ReferenceGrant
 - **Dynamic Resource Allocation**: ResourceClaim, DeviceClass, ResourceSlice, DeviceTaintRule
 - **Generic Resource Client**: Type-safe operations with `ResourceClient<T>` pattern
-- **JSON Serialization**: Built-in support for Kubernetes JSON API
+- **JSON & Typed Protobuf Serialization**: Full support for both Kubernetes JSON API and generated wire-format Protobuf (`klient.protobuf` + `ResourceClient(T).*Protobuf`)
 - **Cluster-Scoped Resources**: 32 cluster-scoped resources (namespacing handled automatically by the registry)
 
 ### Authentication
 - **Bearer token** — static token or in-cluster service-account token
-- **mTLS** — *not supported on Zig 0.17.0* (`std.crypto.tls` cannot present a client
-  certificate); `K8sClient.init` rejects client-cert options rather than ignoring them
+- **mTLS (client certificates)** — supported via `-Dh2=true` (in-memory PEM or file paths, `server_name` SNI override, and `insecure_skip_verify` backed by static `libcurl + mbedTLS`); rejected fast at `K8sClient.init` on the default `-Dh2=false` pure-Zig build
 - **Exec credential plugins** — AWS EKS, GCP GKE, Azure AKS, generic OIDC
 - **In-cluster config** — automatic service-account detection inside a pod
 - Kubeconfig is parsed natively (YAML; no `kubectl` required). HTTP basic auth
@@ -159,12 +152,11 @@ StorageVersionMigration
 - **Response Size Limits**: Configurable max response size (default 16MB) to prevent OOM
 
 ### Quality
-- Comprehensive unit suite (`zig build test`) plus live integration entrypoints; the
-  migration probe force-compiles the whole public API surface
+- Comprehensive unit suite (`zig build test` and `zig build test -Dh2=true`), mTLS + Protobuf fixture integration tests (`zig build test-mtls -Dh2=true`), plus live cluster entrypoints; the migration probe force-compiles the whole public API surface
 - Memory safe with explicit allocator management
 - Type safe with Zig's compile-time type system
-- One dependency: yaml-zig for kubeconfig parsing
-- Live CRUD verified against Kubernetes 1.37.0 (kindest/node) and 1.36.1 (Rancher Desktop) via `kubectl proxy`
+- Zero C dependencies by default (`yaml-zig` only); optional pinned static `libcurl + mbedTLS + nghttp2 + zlib` via `-Dh2=true`
+- Live CRUD verified against Kubernetes 1.37.0 (kindest/node) and 1.36.1 (Rancher Desktop)
 
 ## Installation
 
@@ -191,6 +183,7 @@ In your `build.zig`:
 const klient_dep = b.dependency("klient", .{
     .target = target,
     .optimize = optimize,
+    // .h2 = true, // Enable static libcurl + mbedTLS for mTLS, SNI override, and HTTP/2
 });
 
 exe.root_module.addImport("klient", klient_dep.module("klient"));
@@ -268,8 +261,10 @@ _ = pods.client.get("nope", "default") catch {
 };
 ```
 
-If the error body is not a `Status` — the HTML a load balancer serves, or a protobuf
-body — the HTTP status code is reported instead, so a failure always carries something.
+Kubernetes `Status` error bodies are decoded on both the JSON and Protobuf
+(`runtime.Unknown` wrapping `metav1.Status`) wire paths; if a proxy or load balancer
+returns non-Kubernetes HTML, the HTTP status code is reported instead so a failure
+always carries actionable context.
 
 The sink holds the detail of the **most recent** call made through it, or null. Each
 call frees whatever the previous one left there, so it is safe to reuse across many
@@ -297,15 +292,58 @@ var client = try klient.K8sClient.init(allocator, io, .{
 defer client.deinit();
 ```
 
-> **mTLS is not available on Zig 0.17.0.** Setting `client_cert_data`, `client_key_data`,
-> `client_cert_path`, `client_key_path`, `insecure_skip_verify` or `server_name` returns
-> an error from `init` (`error.ClientCertificatesUnsupported`,
-> `error.InsecureSkipVerifyUnsupported`, `error.TlsServerNameUnsupported`) — these were
-> previously accepted and silently dropped, which left callers believing they were
-> authenticating when they were not.
->
-> Note also that a CA alone will not get you a working HTTPS connection to an API
-> server — see **Connecting & TLS** at the top.
+### With mTLS Client Certificates (`-Dh2=true`)
+
+Build with `-Dh2=true` (or pass `-Dh2=true` / `moduleWithOptions(..., true)` in `build.zig`)
+to enable mutual TLS, SNI hostname override (`server_name`), and `insecure_skip_verify`
+over the pinned static `libcurl + mbedTLS` backend:
+
+```zig
+var client = try klient.K8sClient.init(allocator, io, .{
+    .server = "https://127.0.0.1:6443",
+    .tls_config = .{
+        .ca_cert_data = ca_pem,
+        .client_cert_data = client_cert_pem, // or .client_cert_path = "/path/to/client.crt"
+        .client_key_data = client_key_pem,   // or .client_key_path = "/path/to/client.key"
+        .server_name = "kubernetes.default.svc",
+    },
+});
+defer client.deinit();
+
+// WebSocket exec/attach/port-forward over the same mTLS configuration:
+var ws_client = try klient.WebSocketClient.initWithTls(allocator, io, "https://127.0.0.1:6443", null, .{
+    .ca_cert_data = ca_pem,
+    .client_cert_data = client_cert_pem,
+    .client_key_data = client_key_pem,
+    .server_name = "kubernetes.default.svc",
+});
+defer ws_client.deinit();
+```
+
+### Typed Kubernetes Protobuf CRUD
+
+Every `ResourceClient(T)` exposes `*Protobuf` counterparts alongside JSON CRUD, backed
+by `klient.protobuf` (`encode`, `encodeUnknown`, `decodeUnknownOwned`, `decodeListOwned`):
+
+```zig
+var pods = klient.Pods.init(&client);
+
+var created = try pods.client.createProtobuf(.{
+    .metadata = .{ .name = "web", .namespace = "default" },
+    .spec = .{
+        .containers = &.{
+            .{ .name = "app", .image = "nginx:1.27" },
+        },
+    },
+}, "default");
+defer created.deinit();
+
+var fetched = try pods.client.getProtobuf("web", "default");
+defer fetched.deinit();
+
+var pod_list = try pods.client.listProtobuf("default");
+defer pod_list.deinit();
+```
 
 ### With AWS EKS Authentication
 
@@ -504,9 +542,9 @@ if (klient.isInCluster(io)) {
 ### Pod Exec (WebSocket)
 
 ```zig
-// Initialize WebSocket client. init(allocator, io, api_server, token, ca_cert_data).
-// The direct TLS path cannot reach a normal API server (see Connecting & TLS), so
-// point this at a `kubectl proxy` (http://127.0.0.1:8001) with token/ca null.
+// Initialize WebSocket client: init(allocator, io, api_server, token, ca_cert_data)
+// or initWithTls(allocator, io, api_server, token, tls_config) when built with -Dh2=true.
+// On the default -Dh2=false pure-Zig build, point this at `kubectl proxy` (http://127.0.0.1:8001).
 var ws_client = try klient.WebSocketClient.init(
     allocator,
     io,
@@ -726,7 +764,9 @@ defer allocator.free(logs);
 Run all unit tests (isolated functionality):
 
 ```bash
-zig build test
+zig build test                  # Pure-Zig build (-Dh2=false)
+zig build test -Dh2=true        # Static libcurl + mbedTLS build
+zig build test-mtls -Dh2=true   # mTLS transport, WebSocket, and typed Protobuf CRUD integration tests
 ```
 
 Run specific test suites:
@@ -738,9 +778,8 @@ zig build test-advanced   # TLS + CRD tests
 
 ### Integration Tests
 
-Integration tests run against a real Kubernetes cluster. Because the direct TLS path
-cannot complete a handshake with an API server that requests client certificates (see
-**Connecting & TLS**), the entrypoints connect through `kubectl proxy`:
+Integration tests run against a real Kubernetes cluster (either directly with `-Dh2=true`
+or through `kubectl proxy` on the default pure-Zig build):
 
 ```bash
 kubectl proxy --port=8080 &           # expose the API without TLS
@@ -771,19 +810,21 @@ zig-klient/
 │   ├── klient.zig              # Main library entry point
 │   └── k8s/
 │       ├── client.zig          # Core HTTP client
+│       ├── curl_transport.zig  # Optional static libcurl + mbedTLS transport (-Dh2=true)
+│       ├── protobuf.zig        # Wire-format Kubernetes Protobuf encoder/decoder
 │       ├── types.zig           # Resource type re-exports
 │       ├── types/              # Per-group type definitions
 │       ├── resource_registry.zig  # Comptime kind → API path / plural / scope
-│       ├── resources.zig      # Resource operations
+│       ├── resources.zig      # Resource operations (JSON + *Protobuf CRUD)
 │       ├── retry.zig           # Retry logic
 │       ├── watch.zig           # Watch API & Informers
 │       ├── discovery.zig       # /apis discovery for optional APIs
-│       ├── tls.zig             # Custom CA loading (mTLS is unavailable on both toolchains)
+│       ├── tls.zig             # TLS configuration, PEM/CA helpers, and mTLS validation
 │       ├── crd.zig             # CRD support
 │       ├── exec_credential.zig # Cloud auth
 │       └── kubeconfig_yaml.zig # Native kubeconfig parsing (no kubectl)
-├── tests/                      # Unit tests (isolated)
-│   ├── entrypoints/            # Live integration tests (via kubectl proxy)
+├── tests/                      # Unit and fixture-backed tests
+│   ├── entrypoints/            # Live integration tests and local mTLS/HTTP2 fixtures
 │   └── comprehensive/          # Larger live scenarios
 └── docs/                       # Documentation
 ```
@@ -797,7 +838,7 @@ zig-klient/
 | HTTP Operations | All methods | All methods | Yes |
 | Typed resource kinds | 73 modeled | 73 | GA kinds through 1.37 |
 | API Groups | 19 | 19 | Yes |
-| Auth Methods | 5 | 4 | No HTTP basic auth — removed from K8s 1.19+ |
+| Auth Methods | 5 | 4 | Bearer, mTLS (`-Dh2=true`), exec plugins, in-cluster (no HTTP basic auth — removed in K8s 1.19+) |
 | In-Cluster Config | Yes | Yes | Yes |
 | Delete Options | Yes | Yes | Yes |
 | Create/Update Options | Yes | Yes | Yes |
@@ -807,8 +848,8 @@ zig-klient/
 | Field/Label Selectors | Yes | Yes | Yes |
 | Pagination | Yes | Yes | Yes |
 | Server-Side Apply | Yes | Yes | Yes |
-| WebSocket Support | Yes | Yes (native) | Yes |
-| Protobuf Transport | Yes | Raw request/response bodies | Serialization is caller-owned |
+| WebSocket Support | Yes | Yes (native + `-Dh2=true` mTLS) | Yes |
+| Protobuf Transport & Serialization | Yes | Typed CRUD + raw transport | Generated K8s wire schemas (`klient.protobuf` + `ResourceClient(T).*Protobuf`) |
 | Gateway API | Yes | Yes (standard channel, 10 kinds) | Yes |
 | Dynamic Resource Allocation | Yes | Yes (incl. DeviceTaintRule) | Yes |
 | Mutating Admission Policy | Yes (GA 1.36) | Yes | Yes |
@@ -860,7 +901,7 @@ Contributions are welcome! Please:
 - [x] 73 Kubernetes resource types across 19 API groups (current through K8s 1.37)
 - [x] All HTTP methods (GET, POST, PUT, DELETE, PATCH)
 - [x] Bearer token auth
-- [ ] mTLS auth — blocked on `std.crypto.tls` client-certificate support
+- [x] mTLS auth (client certificates, SNI override, and `insecure_skip_verify` via `-Dh2=true` static libcurl + mbedTLS backend)
 - [x] Exec credential plugins (AWS, GCP, Azure)
 - [x] In-cluster configuration with service account
 - [x] Delete options (grace period, propagation policy, preconditions)
@@ -877,7 +918,7 @@ Contributions are welcome! Please:
 - [x] Scale subresources
 - [x] WebSocket operations (pod exec, attach, port-forward)
 - [x] Raw Kubernetes Protobuf request transport
-- [ ] Typed Kubernetes Protobuf serialization
+- [x] Typed Kubernetes Protobuf serialization (`klient.protobuf.encode` / `encodeUnknown` / `decodeUnknownOwned` + `ResourceClient(T).*Protobuf` CRUD)
 - [x] Gateway API (GatewayClass, Gateway, HTTPRoute, GRPCRoute, ReferenceGrant)
 - [x] Dynamic Resource Allocation (ResourceClaim, DeviceClass, ResourceSlice, DeviceTaintRule)
 - [x] Metrics Server API (pod and node CPU/memory metrics)

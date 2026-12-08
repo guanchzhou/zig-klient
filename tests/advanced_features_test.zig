@@ -17,31 +17,60 @@ test "TLS Config - Basic structure" {
     try std.testing.expect(!config.insecure_skip_verify);
 }
 
-// Zig 0.16's std.crypto.tls cannot present a client certificate, and
-// std.http.Client exposes no verification switches. These options used to be
-// accepted and silently dropped, so the caller believed they were authenticating.
+// On the pure-Zig transport (!klient.tls_c_enabled), std.crypto.tls cannot present a
+// client certificate and std.http.Client exposes no verification switches. When built
+// with -Dh2=true (klient.tls_c_enabled), static libcurl + mbedTLS supports full mTLS,
+// SNI override, and insecure_skip_verify while still rejecting half-configured certs.
 test "TLS - unsupported options are rejected at construction, not ignored" {
     const allocator = std.testing.allocator;
 
-    try std.testing.expectError(error.ClientCertificatesUnsupported, klient.K8sClient.init(allocator, std.testing.io, .{
-        .server = "https://example.invalid",
-        .tls_config = .{ .client_cert_data = "-----BEGIN CERTIFICATE-----" },
-    }));
+    if (!klient.tls_c_enabled) {
+        try std.testing.expectError(error.ClientCertificatesUnsupported, klient.K8sClient.init(allocator, std.testing.io, .{
+            .server = "https://example.invalid",
+            .tls_config = .{ .client_cert_data = "-----BEGIN CERTIFICATE-----" },
+        }));
 
-    try std.testing.expectError(error.ClientCertificatesUnsupported, klient.K8sClient.init(allocator, std.testing.io, .{
-        .server = "https://example.invalid",
-        .tls_config = .{ .client_key_path = "/path/to/key.pem" },
-    }));
+        try std.testing.expectError(error.ClientCertificatesUnsupported, klient.K8sClient.init(allocator, std.testing.io, .{
+            .server = "https://example.invalid",
+            .tls_config = .{ .client_key_path = "/path/to/key.pem" },
+        }));
 
-    try std.testing.expectError(error.InsecureSkipVerifyUnsupported, klient.K8sClient.init(allocator, std.testing.io, .{
-        .server = "https://example.invalid",
-        .tls_config = .{ .insecure_skip_verify = true },
-    }));
+        try std.testing.expectError(error.InsecureSkipVerifyUnsupported, klient.K8sClient.init(allocator, std.testing.io, .{
+            .server = "https://example.invalid",
+            .tls_config = .{ .insecure_skip_verify = true },
+        }));
 
-    try std.testing.expectError(error.TlsServerNameUnsupported, klient.K8sClient.init(allocator, std.testing.io, .{
-        .server = "https://example.invalid",
-        .tls_config = .{ .server_name = "kubernetes.default" },
-    }));
+        try std.testing.expectError(error.TlsServerNameUnsupported, klient.K8sClient.init(allocator, std.testing.io, .{
+            .server = "https://example.invalid",
+            .tls_config = .{ .server_name = "kubernetes.default" },
+        }));
+    } else {
+        try std.testing.expectError(error.IncompleteClientCertificateConfig, klient.K8sClient.init(allocator, std.testing.io, .{
+            .server = "https://example.invalid",
+            .tls_config = .{ .client_cert_data = "-----BEGIN CERTIFICATE-----" },
+        }));
+
+        try std.testing.expectError(error.IncompleteClientCertificateConfig, klient.K8sClient.init(allocator, std.testing.io, .{
+            .server = "https://example.invalid",
+            .tls_config = .{ .client_key_path = "/path/to/key.pem" },
+        }));
+
+        {
+            var insecure_client = try klient.K8sClient.init(allocator, std.testing.io, .{
+                .server = "https://example.invalid",
+                .tls_config = .{ .insecure_skip_verify = true },
+            });
+            defer insecure_client.deinit();
+        }
+
+        {
+            var sni_client = try klient.K8sClient.init(allocator, std.testing.io, .{
+                .server = "https://example.invalid",
+                .tls_config = .{ .server_name = "kubernetes.default" },
+            });
+            defer sni_client.deinit();
+        }
+    }
 }
 
 // Direct HTTPS to an API server is blocked in std, not in this library.

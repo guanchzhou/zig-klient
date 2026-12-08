@@ -3,6 +3,7 @@ const QueryWriter = @import("query.zig").QueryWriter;
 const crypto = std.crypto;
 const tls = @import("tls.zig");
 const path_mod = @import("path.zig");
+const curl_transport = @import("curl_transport.zig");
 
 /// WebSocket client for the Kubernetes streaming protocol (SPDY channel framing
 /// over WebSocket). Used for: exec, attach, port-forward.
@@ -17,6 +18,7 @@ pub const WebSocketClient = struct {
     token: ?[]const u8,
     ca_cert_data: ?[]const u8,
     http_client: std.http.Client,
+    curl_tls: ?curl_transport.PreparedTls = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -25,28 +27,73 @@ pub const WebSocketClient = struct {
         token: ?[]const u8,
         ca_cert_data: ?[]const u8,
     ) !WebSocketClient {
+        const tls_cfg: ?tls.TlsConfig = if (ca_cert_data) |ca| .{ .ca_cert_data = ca } else null;
+        return initWithTls(allocator, io, api_server, token, tls_cfg);
+    }
+
+    pub fn initWithTls(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        api_server: []const u8,
+        token: ?[]const u8,
+        tls_config: ?tls.TlsConfig,
+    ) !WebSocketClient {
+        if (!curl_transport.enabled) {
+            if (tls_config) |cfg| {
+                if (cfg.client_cert_data != null or cfg.client_cert_path != null or
+                    cfg.client_key_data != null or cfg.client_key_path != null)
+                {
+                    return error.ClientCertificatesUnsupported;
+                }
+                if (cfg.insecure_skip_verify) {
+                    return error.InsecureSkipVerifyUnsupported;
+                }
+                if (cfg.server_name != null) {
+                    return error.TlsServerNameUnsupported;
+                }
+            }
+        }
         if (token) |t| try path_mod.validateBearerToken(t);
+
+        var curl_tls: ?curl_transport.PreparedTls = if (curl_transport.enabled)
+            (if (tls_config) |cfg| try curl_transport.PreparedTls.init(allocator, io, cfg) else null)
+        else
+            null;
+        errdefer if (curl_tls) |*ct| ct.deinit(allocator, io);
 
         var http_client = std.http.Client{ .allocator = allocator, .io = io };
         errdefer http_client.deinit();
         const now = std.Io.Timestamp.now(io, .real);
-        // A supplied cluster CA replaces the system roots rather than joining them.
-        // Setting `now` is what stops std.http.Client from rescanning them lazily.
-        if (ca_cert_data == null) http_client.ca_bundle.rescan(allocator, io, now) catch {};
-        http_client.now = now;
+        if (!curl_transport.enabled) {
+            const custom_ca = if (tls_config) |cfg|
+                cfg.ca_cert_data != null or cfg.ca_cert_path != null
+            else
+                false;
+            // A supplied cluster CA replaces the system roots rather than joining them.
+            // Setting `now` is what stops std.http.Client from rescanning them lazily.
+            if (!custom_ca) http_client.ca_bundle.rescan(allocator, io, now) catch {};
+            http_client.now = now;
+
+            if (tls_config) |cfg| {
+                if (cfg.ca_cert_data) |ca| {
+                    try tls.addCaCertData(&http_client, allocator, io, now, ca);
+                } else if (cfg.ca_cert_path) |ca_path| {
+                    try http_client.ca_bundle.addCertsFromFilePathAbsolute(allocator, io, now, ca_path);
+                }
+            }
+        } else {
+            http_client.now = now;
+        }
 
         const api_server_owned = try allocator.dupe(u8, api_server);
         errdefer allocator.free(api_server_owned);
         const token_owned = if (token) |t| try allocator.dupe(u8, t) else null;
         errdefer if (token_owned) |t| allocator.free(t);
-        const ca_owned = if (ca_cert_data) |ca| try allocator.dupe(u8, ca) else null;
-        errdefer if (ca_owned) |c| allocator.free(c);
-
-        // Load the cluster CA so wss:// to a private-CA API server verifies the
-        // server certificate (previously the CA was ignored — a TLS trust gap).
-        if (ca_owned) |ca| {
-            try tls.addCaCertData(&http_client, allocator, io, now, ca);
-        }
+        const ca_owned = if (tls_config) |cfg|
+            (if (cfg.ca_cert_data) |ca| try allocator.dupe(u8, ca) else null)
+        else
+            null;
+        errdefer if (ca_owned) |ca| allocator.free(ca);
 
         return WebSocketClient{
             .allocator = allocator,
@@ -55,6 +102,7 @@ pub const WebSocketClient = struct {
             .token = token_owned,
             .ca_cert_data = ca_owned,
             .http_client = http_client,
+            .curl_tls = curl_tls,
         };
     }
 
@@ -62,6 +110,7 @@ pub const WebSocketClient = struct {
         self.allocator.free(self.api_server);
         if (self.token) |t| self.allocator.free(t);
         if (self.ca_cert_data) |ca| self.allocator.free(ca);
+        if (self.curl_tls) |*ct| ct.deinit(self.allocator, self.io);
         self.http_client.deinit();
     }
 
@@ -76,6 +125,33 @@ pub const WebSocketClient = struct {
         const ws_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ self.api_server, path });
         defer self.allocator.free(ws_url);
         try path_mod.validateRequestUrl(ws_url);
+
+        if (curl_transport.enabled and
+            (std.ascii.startsWithIgnoreCase(self.api_server, "https://") or
+                std.ascii.startsWithIgnoreCase(self.api_server, "wss://")))
+        {
+            const ws_stream = try curl_transport.WsStream.connect(
+                self.allocator,
+                self.io,
+                ws_url,
+                subprotocol,
+                self.token,
+                if (self.curl_tls) |*ct| ct else null,
+            );
+            errdefer ws_stream.deinit(self.allocator);
+            const negotiated = try self.allocator.dupe(u8, ws_stream.negotiatedSubprotocol());
+
+            return WebSocketConnection{
+                .allocator = self.allocator,
+                .io = self.io,
+                .backend = .{ .curl_ws = ws_stream },
+                .subprotocol = negotiated,
+                .connected = true,
+                .read_buffer = .empty,
+                .write_buffer = .empty,
+            };
+        }
+
         const uri = try std.Uri.parse(ws_url);
 
         // RFC 6455 §4.1: random 16-byte nonce, base64-encoded.
@@ -143,7 +219,7 @@ pub const WebSocketClient = struct {
         return WebSocketConnection{
             .allocator = self.allocator,
             .io = self.io,
-            .req = req,
+            .backend = .{ .std_http = req },
             .subprotocol = try self.allocator.dupe(u8, subprotocol),
             .connected = true,
             .read_buffer = .empty,
@@ -442,28 +518,41 @@ pub fn receiveFromStream(
 /// Holds the upgraded HTTP request alive so its TLS-aware connection can be used
 /// for raw frame I/O; releasing `req` (in deinit) tears the connection down.
 pub const WebSocketConnection = struct {
+    pub const Backend = union(enum) {
+        std_http: std.http.Client.Request,
+        curl_ws: *curl_transport.WsStream,
+    };
+
     allocator: std.mem.Allocator,
     io: std.Io,
-    req: std.http.Client.Request,
+    backend: Backend,
     subprotocol: []const u8,
     connected: bool,
     read_buffer: std.ArrayList(u8),
     write_buffer: std.ArrayList(u8),
 
     fn connWriter(self: *WebSocketConnection) *std.Io.Writer {
-        return self.req.connection.?.writer();
+        return switch (self.backend) {
+            .std_http => |*req| req.connection.?.writer(),
+            .curl_ws => |ws| ws.writer(),
+        };
     }
 
     fn connReader(self: *WebSocketConnection) *std.Io.Reader {
-        return self.req.connection.?.reader();
+        return switch (self.backend) {
+            .std_http => |*req| req.connection.?.reader(),
+            .curl_ws => |ws| ws.reader(),
+        };
     }
 
     pub fn deinit(self: *WebSocketConnection) void {
         self.allocator.free(self.subprotocol);
         self.read_buffer.deinit(self.allocator);
         self.write_buffer.deinit(self.allocator);
-        // Releasing the (non-keep-alive) request closes the upgraded connection.
-        self.req.deinit();
+        switch (self.backend) {
+            .std_http => |*req| req.deinit(),
+            .curl_ws => |ws| ws.deinit(self.allocator),
+        }
         self.connected = false;
     }
 
@@ -471,7 +560,10 @@ pub const WebSocketConnection = struct {
     fn sendFrame(self: *WebSocketConnection, opcode: OpCode, payload: []const u8) !void {
         if (!self.connected) return error.NotConnected;
         try writeFrame(self.allocator, self.io, self.connWriter(), &self.write_buffer, opcode, payload);
-        try self.req.connection.?.flush();
+        switch (self.backend) {
+            .std_http => |*req| try req.connection.?.flush(),
+            .curl_ws => |ws| try ws.writer().flush(),
+        }
     }
 
     fn sendPong(self: *WebSocketConnection, payload: []const u8) !void {
