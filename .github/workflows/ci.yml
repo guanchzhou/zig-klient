@@ -9,8 +9,8 @@ on:
 permissions:
   contents: read
 
-# Dependencies (yaml-zig, zig-protobuf) are git-pinned in build.zig.zon and fetched
-# by `zig build`, so no sibling checkout is needed.
+# Dependencies (yaml-zig, plus lazy C tarballs for -Dh2=true) are pinned in
+# build.zig.zon and fetched by `zig build`, so no sibling checkout is needed.
 jobs:
   lint:
     name: zig fmt
@@ -29,7 +29,7 @@ jobs:
           tar -xf zig.tar.xz
           echo "$PWD/zig-x86_64-linux-0.17.0" >> "$GITHUB_PATH"
       - name: Check formatting
-        run: zig fmt --check src/ tests/ build.zig build.zig.zon
+        run: zig fmt --check src/ tests/ libs/ build.zig build.zig.zon
 
   protobuf-drift:
     name: Protobuf schema drift
@@ -91,6 +91,10 @@ jobs:
       - name: Build
         run: zig build
       - name: Unit tests
+        env:
+          KUBECONFIG: ""
         run: zig build test
       - name: Compile integration entrypoints
         run: zig build build-integration-tests
+      - name: ListClient HTTP/2 unit tests (-Dh2=true)
+        run: zig build test-list-client-unit -Dh2=true

@@ -427,3 +427,175 @@ test "kubeconfig - loadFromPathLimited rejects files larger than max_bytes inste
     defer cfg.deinit(allocator);
     try std.testing.expectEqualStrings("dev", cfg.current_context);
 }
+
+test "kubeconfig - exec.env, interactiveMode, provideClusterInfo, and user.tokenFile" {
+    const allocator = std.testing.allocator;
+    var config = try parseConfig(allocator,
+        \\apiVersion: v1
+        \\kind: Config
+        \\current-context: c
+        \\clusters:
+        \\- name: cl
+        \\  cluster:
+        \\    server: https://a.example.com:6443
+        \\contexts:
+        \\- name: c
+        \\  context:
+        \\    cluster: cl
+        \\    user: plugin-user
+        \\users:
+        \\- name: plugin-user
+        \\  user:
+        \\    exec:
+        \\      apiVersion: client.authentication.k8s.io/v1
+        \\      command: custom-exec
+        \\      interactiveMode: IfAvailable
+        \\      provideClusterInfo: true
+        \\      env:
+        \\      - name: AWS_PROFILE
+        \\        value: staging
+        \\      - name: EXTRA_FLAG
+        \\        value: enabled
+        \\- name: null-env-user
+        \\  user:
+        \\    exec:
+        \\      command: bare-exec
+        \\      env: null
+        \\      provideClusterInfo: false
+        \\- name: sa-user
+        \\  user:
+        \\    tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+    );
+    defer config.deinit(allocator);
+
+    const plugin_user = config.getUserByName("plugin-user").?;
+    const exec = plugin_user.exec.?;
+    try std.testing.expectEqualStrings("custom-exec", exec.command.?);
+    try std.testing.expectEqualStrings("client.authentication.k8s.io/v1", exec.api_version.?);
+    try std.testing.expectEqualStrings("IfAvailable", exec.interactive_mode.?);
+    try std.testing.expectEqual(true, exec.provide_cluster_info.?);
+
+    const envs = exec.env.?;
+    try std.testing.expectEqual(@as(usize, 2), envs.len);
+    try std.testing.expectEqualStrings("AWS_PROFILE", envs[0].name);
+    try std.testing.expectEqualStrings("staging", envs[0].value);
+    try std.testing.expectEqualStrings("EXTRA_FLAG", envs[1].name);
+    try std.testing.expectEqualStrings("enabled", envs[1].value);
+
+    const null_env_user = config.getUserByName("null-env-user").?;
+    const bare_exec = null_env_user.exec.?;
+    try std.testing.expectEqualStrings("bare-exec", bare_exec.command.?);
+    try std.testing.expect(bare_exec.env == null);
+    try std.testing.expect(bare_exec.interactive_mode == null);
+    try std.testing.expectEqual(false, bare_exec.provide_cluster_info.?);
+
+    const sa_user = config.getUserByName("sa-user").?;
+    try std.testing.expectEqualStrings("/var/run/secrets/kubernetes.io/serviceaccount/token", sa_user.token_file.?);
+    try std.testing.expect(sa_user.token == null);
+}
+
+test "kubeconfig - loadFromPaths merges files with first-seen precedence" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const config_first =
+        \\apiVersion: v1
+        \\kind: Config
+        \\current-context: ctx-primary
+        \\clusters:
+        \\- name: shared-cluster
+        \\  cluster:
+        \\    server: https://first.example.com:6443
+        \\- name: only-first-cluster
+        \\  cluster:
+        \\    server: https://only1.example.com:6443
+        \\contexts:
+        \\- name: ctx-primary
+        \\  context:
+        \\    cluster: shared-cluster
+        \\    user: shared-user
+        \\    namespace: ns-first
+        \\users:
+        \\- name: shared-user
+        \\  user:
+        \\    token: first-token
+    ;
+
+    const config_second =
+        \\apiVersion: v1
+        \\kind: Config
+        \\current-context: ctx-secondary
+        \\clusters:
+        \\- name: shared-cluster
+        \\  cluster:
+        \\    server: https://second.example.com:6443
+        \\- name: only-second-cluster
+        \\  cluster:
+        \\    server: https://only2.example.com:6443
+        \\contexts:
+        \\- name: ctx-primary
+        \\  context:
+        \\    cluster: only-second-cluster
+        \\    user: only-second-user
+        \\    namespace: ns-second
+        \\- name: ctx-secondary
+        \\  context:
+        \\    cluster: only-second-cluster
+        \\    user: only-second-user
+        \\    namespace: ns-two
+        \\users:
+        \\- name: shared-user
+        \\  user:
+        \\    token: second-token
+        \\- name: only-second-user
+        \\  user:
+        \\    token: unique-second-token
+    ;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "first.yaml", .data = config_first });
+    try tmp.dir.writeFile(io, .{ .sub_path = "second.yaml", .data = config_second });
+
+    const path1 = try tmp.dir.realPathFileAlloc(io, "first.yaml", allocator);
+    defer allocator.free(path1);
+    const path2 = try tmp.dir.realPathFileAlloc(io, "second.yaml", allocator);
+    defer allocator.free(path2);
+    const missing_path = try std.fmt.allocPrint(allocator, "{s}.nonexistent", .{path2});
+    defer allocator.free(missing_path);
+
+    var parser = klient.KubeconfigParser.init(allocator, io);
+    var merged = try parser.loadFromPaths(&.{ "", path1, "", path2, missing_path, "" });
+    defer merged.deinit(allocator);
+
+    // First-seen current-context wins.
+    try std.testing.expectEqualStrings("ctx-primary", merged.current_context);
+
+    // Duplicate cluster keeps first-seen server; unique clusters from both files are present.
+    try std.testing.expectEqual(@as(usize, 3), merged.clusters.len);
+    try std.testing.expectEqualStrings("https://first.example.com:6443", merged.getClusterByName("shared-cluster").?.server);
+    try std.testing.expectEqualStrings("https://only1.example.com:6443", merged.getClusterByName("only-first-cluster").?.server);
+    try std.testing.expectEqualStrings("https://only2.example.com:6443", merged.getClusterByName("only-second-cluster").?.server);
+
+    // Duplicate context keeps first-seen definition; unique context from second file is appended.
+    try std.testing.expectEqual(@as(usize, 2), merged.contexts.len);
+    const primary_ctx = merged.getContextByName("ctx-primary").?;
+    try std.testing.expectEqualStrings("shared-cluster", primary_ctx.cluster);
+    try std.testing.expectEqualStrings("shared-user", primary_ctx.user);
+    try std.testing.expectEqualStrings("ns-first", primary_ctx.namespace.?);
+
+    const secondary_ctx = merged.getContextByName("ctx-secondary").?;
+    try std.testing.expectEqualStrings("only-second-cluster", secondary_ctx.cluster);
+    try std.testing.expectEqualStrings("only-second-user", secondary_ctx.user);
+    try std.testing.expectEqualStrings("ns-two", secondary_ctx.namespace.?);
+
+    // Duplicate user keeps first-seen token; unique user from second file is appended.
+    try std.testing.expectEqual(@as(usize, 2), merged.users.len);
+    try std.testing.expectEqualStrings("first-token", merged.getUserByName("shared-user").?.token.?);
+    try std.testing.expectEqualStrings("unique-second-token", merged.getUserByName("only-second-user").?.token.?);
+
+    // Empty or all-missing path lists return FileNotFound.
+    try std.testing.expectError(error.FileNotFound, parser.loadFromPaths(&.{ "", "" }));
+    try std.testing.expectError(error.FileNotFound, parser.loadFromPaths(&.{ missing_path, missing_path }));
+}

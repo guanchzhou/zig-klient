@@ -745,13 +745,17 @@ pub const K8sClient = struct {
                     defer if (content_type_copy) |content_type|
                         self.allocator.free(content_type);
 
-                    var transfer_buffer: [16384]u8 = undefined;
+                    const ResponseScratch = struct {
+                        transfer: [16384]u8,
+                        decompress: [std.compress.flate.max_window_len]u8,
+                    };
+                    const scratch = try self.allocator.create(ResponseScratch);
+                    defer self.allocator.destroy(scratch);
                     var decompress: std.http.Decompress = undefined;
-                    var decompress_buffer: [std.compress.flate.max_window_len]u8 = undefined;
                     const reader = response.readerDecompressing(
-                        &transfer_buffer,
+                        &scratch.transfer,
                         &decompress,
-                        &decompress_buffer,
+                        &scratch.decompress,
                     );
                     callback(context, StreamResponseMeta{
                         .status = status,

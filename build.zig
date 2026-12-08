@@ -301,11 +301,18 @@ fn buildLibcurl(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     return .{ .lib = curl, .bindings = translate.createModule() };
 }
 
-// Export the module for use as a dependency
+// Export a standalone module for callers constructing it directly via build.zig
 pub fn module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
-    return b.addModule("klient", .{
-        .root_source_file = b.path("src/klient.zig"),
+    const yaml = b.dependency("yaml", .{
         .target = target,
         .optimize = optimize,
     });
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/klient.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    mod.addImport("yaml", yaml.module("yaml"));
+    return mod;
 }

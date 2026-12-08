@@ -365,3 +365,130 @@ test "WebSocket - receiveFromStream reports a close frame" {
         ws.receiveFromStream(std.testing.allocator, std.testing.io, &reader, &sink.writer),
     );
 }
+
+test "WebSocket - receiveFromStream reassembles multi-fragment binary SPDY message" {
+    const allocator = std.testing.allocator;
+    // Fragment 1: .binary (FIN=0) carrying only the channel byte [0x01]
+    // Fragment 2: .continuation (FIN=0) carrying "hel"
+    // Fragment 3: .continuation (FIN=1) carrying "lo"
+    const frames = [_]u8{
+        0x02, 0x01, 0x01,
+        0x00, 0x03, 'h',
+        'e',  'l',  0x80,
+        0x02, 'l',  'o',
+    };
+    var reader: std.Io.Reader = .fixed(&frames);
+    var sink: std.Io.Writer.Allocating = .init(allocator);
+    defer sink.deinit();
+
+    const msg = try ws.receiveFromStream(allocator, std.testing.io, &reader, &sink.writer);
+    defer msg.deinit(allocator);
+
+    try std.testing.expectEqual(@as(u8, 1), msg.channel);
+    try std.testing.expectEqualStrings("hello", msg.data);
+    try std.testing.expectEqual(@as(usize, 0), sink.written().len);
+}
+
+test "WebSocket - receiveFromStream answers interleaved ping mid-fragmentation without clobbering payload" {
+    const allocator = std.testing.allocator;
+    // Fragment 1: .binary (FIN=0) channel 2 + "err"
+    // Interleaved: .ping (FIN=1) payload "ping"
+    // Fragment 2: .continuation (FIN=1) "or"
+    const frames = [_]u8{
+        0x02, 0x04, 0x02, 'e', 'r', 'r',
+        0x89, 0x04, 'p',  'i', 'n', 'g',
+        0x80, 0x02, 'o',  'r',
+    };
+    var reader: std.Io.Reader = .fixed(&frames);
+    var pongs: std.Io.Writer.Allocating = .init(allocator);
+    defer pongs.deinit();
+
+    const msg = try ws.receiveFromStream(allocator, std.testing.io, &reader, &pongs.writer);
+    defer msg.deinit(allocator);
+
+    try std.testing.expectEqual(@as(u8, 2), msg.channel);
+    try std.testing.expectEqualStrings("error", msg.data);
+
+    // Verify masked pong frame carries echoed "ping" payload (2 header + 4 mask + 4 payload).
+    const written = pongs.written();
+    try std.testing.expectEqual(@as(usize, 10), written.len);
+    try std.testing.expectEqual(@as(u8, 0x8A), written[0]);
+    try std.testing.expectEqual(@as(u8, 0x84), written[1]);
+    var unmasked: [4]u8 = undefined;
+    for (0..4) |i| {
+        unmasked[i] = written[6 + i] ^ written[2 + (i % 4)];
+    }
+    try std.testing.expectEqualStrings("ping", &unmasked);
+}
+
+test "WebSocket - receiveFromStream rejects fragmentation protocol violations" {
+    const allocator = std.testing.allocator;
+
+    // .continuation without an initial data frame (FIN=0 and FIN=1)
+    for ([_][]const u8{
+        &.{ 0x00, 0x02, 0x01, 'a' },
+        &.{ 0x80, 0x02, 0x01, 'a' },
+    }) |orphan_continuation| {
+        var reader: std.Io.Reader = .fixed(orphan_continuation);
+        var sink: std.Io.Writer.Allocating = .init(allocator);
+        defer sink.deinit();
+        try std.testing.expectError(
+            error.UnexpectedFrameType,
+            ws.receiveFromStream(allocator, std.testing.io, &reader, &sink.writer),
+        );
+    }
+
+    // New .binary or .text data frame started before FIN=1 on current message
+    for ([_][]const u8{
+        &.{ 0x02, 0x02, 0x01, 'a', 0x82, 0x02, 0x01, 'b' },
+        &.{ 0x02, 0x02, 0x01, 'a', 0x81, 0x02, 0x01, 'b' },
+    }) |interleaved_data| {
+        var reader: std.Io.Reader = .fixed(interleaved_data);
+        var sink: std.Io.Writer.Allocating = .init(allocator);
+        defer sink.deinit();
+        try std.testing.expectError(
+            error.UnexpectedFrameType,
+            ws.receiveFromStream(allocator, std.testing.io, &reader, &sink.writer),
+        );
+    }
+
+    // Empty reassembled SPDY payload (0 bytes across fragments)
+    {
+        var reader: std.Io.Reader = .fixed(&.{ 0x02, 0x00, 0x80, 0x00 });
+        var sink: std.Io.Writer.Allocating = .init(allocator);
+        defer sink.deinit();
+        try std.testing.expectError(
+            error.InvalidSPDYFrame,
+            ws.receiveFromStream(allocator, std.testing.io, &reader, &sink.writer),
+        );
+    }
+}
+
+test "WebSocket - receiveFromStream enforces max_frame_payload across fragments" {
+    const allocator = std.testing.allocator;
+    const chunk_len = 9 * 1024 * 1024;
+    const header_len = 10; // 2 base header bytes + 8-byte extended length
+    const input = try allocator.alloc(u8, 2 * (header_len + chunk_len));
+    defer allocator.free(input);
+    @memset(input, 0x01);
+
+    // Fragment 1: .binary (FIN=0), 9 MiB
+    input[0] = 0x02;
+    input[1] = 127;
+    std.mem.writeInt(u64, input[2..][0..8], chunk_len, .big);
+
+    // Fragment 2: .continuation (FIN=1), 9 MiB (cumulative 18 MiB > 16 MiB cap)
+    const second = header_len + chunk_len;
+    input[second] = 0x80;
+    input[second + 1] = 127;
+    std.mem.writeInt(u64, input[second + 2 ..][0..8], chunk_len, .big);
+
+    var reader: std.Io.Reader = .fixed(input);
+    var sink: std.Io.Writer.Allocating = .init(allocator);
+    defer sink.deinit();
+
+    try std.testing.expectError(
+        error.FrameTooLarge,
+        ws.receiveFromStream(allocator, std.testing.io, &reader, &sink.writer),
+    );
+}

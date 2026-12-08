@@ -334,3 +334,137 @@ test "TLS - addCertsFromPem rejects input without a complete certificate" {
         tls.addCertsFromPem(&bundle, allocator, test_ca_pem[0..100], 1_800_000_000),
     );
 }
+
+test "TLS - decodeBase64Cert handles single-line, wrapped whitespace, empty, and invalid input" {
+    const allocator = std.testing.allocator;
+
+    // Single-line padded and unpadded base64
+    {
+        const single = try tls.decodeBase64Cert(allocator, "SGVsbG8gV29ybGQh");
+        defer allocator.free(single);
+        try std.testing.expectEqualStrings("Hello World!", single);
+    }
+    {
+        const padded_one = try tls.decodeBase64Cert(allocator, "SGVsbG8=");
+        defer allocator.free(padded_one);
+        try std.testing.expectEqualStrings("Hello", padded_one);
+    }
+    {
+        const padded_two = try tls.decodeBase64Cert(allocator, "SGVsbG8hIQ==");
+        defer allocator.free(padded_two);
+        try std.testing.expectEqualStrings("Hello!!", padded_two);
+    }
+
+    // Multi-line base64 with LF
+    {
+        const lf_wrapped = try tls.decodeBase64Cert(allocator, "SGVs\nbG8g\nV29y\nbGQh\n");
+        defer allocator.free(lf_wrapped);
+        try std.testing.expectEqualStrings("Hello World!", lf_wrapped);
+    }
+
+    // Multi-line base64 with CRLF
+    {
+        const crlf_wrapped = try tls.decodeBase64Cert(allocator, "SGVs\r\nbG8=\r\n");
+        defer allocator.free(crlf_wrapped);
+        try std.testing.expectEqualStrings("Hello", crlf_wrapped);
+    }
+
+    // Spaces and tabs interspersed
+    {
+        const spaced = try tls.decodeBase64Cert(allocator, " \t SGVs \t bG8g  V29y\tbGQh \t ");
+        defer allocator.free(spaced);
+        try std.testing.expectEqualStrings("Hello World!", spaced);
+    }
+
+    // Empty and whitespace-only input
+    {
+        const empty = try tls.decodeBase64Cert(allocator, "");
+        defer allocator.free(empty);
+        try std.testing.expectEqual(@as(usize, 0), empty.len);
+    }
+    {
+        const ws_only = try tls.decodeBase64Cert(allocator, " \t\r\n ");
+        defer allocator.free(ws_only);
+        try std.testing.expectEqual(@as(usize, 0), ws_only.len);
+    }
+
+    // Invalid characters and invalid padding fail without leaking memory
+    try std.testing.expectError(error.InvalidCharacter, tls.decodeBase64Cert(allocator, "SGVs*bG8="));
+    try std.testing.expectError(error.InvalidCharacter, tls.decodeBase64Cert(allocator, "!!!not-base64!!!"));
+    try std.testing.expectError(error.InvalidPadding, tls.decodeBase64Cert(allocator, "SGVsb"));
+}
+
+test "proxy_fallback - proxy_urls includes both 8001 and 8080 with 8001 first" {
+    const urls = klient.proxy_fallback.proxy_urls;
+    try std.testing.expectEqual(@as(usize, 4), urls.len);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8001", urls[0]);
+    try std.testing.expectEqualStrings("http://localhost:8001", urls[1]);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080", urls[2]);
+    try std.testing.expectEqualStrings("http://localhost:8080", urls[3]);
+}
+
+fn serveMockClusterInfo(server: *std.Io.net.Server, io: std.Io) !void {
+    var served: usize = 0;
+    while (served < 2) : (served += 1) {
+        var stream = try server.accept(io);
+        defer stream.close(io);
+
+        var read_buf: [4096]u8 = undefined;
+        var write_buf: [4096]u8 = undefined;
+        var stream_reader = stream.reader(io, &read_buf);
+        var stream_writer = stream.writer(io, &write_buf);
+        var http_server = std.http.Server.init(&stream_reader.interface, &stream_writer.interface);
+
+        var req = try http_server.receiveHead();
+        const body: []const u8 = if (std.mem.eql(u8, req.head.target, "/version"))
+            "{\"gitVersion\":\"v1.37.0\"}"
+        else if (std.mem.eql(u8, req.head.target, "/api/v1/nodes?limit=1"))
+            "{\"items\":[]}"
+        else
+            return error.UnexpectedRequestTarget;
+
+        try req.respond(body, .{
+            .status = .ok,
+            .keep_alive = false,
+            .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+        });
+    }
+}
+
+test "proxy_fallback - connectWithFallback connects directly to HTTP loopback endpoint" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const bind_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try bind_addr.listen(io, .{});
+    defer server.deinit(io);
+
+    const port = server.socket.address.getPort();
+    try std.testing.expect(port != 0);
+
+    var server_future = try io.concurrent(serveMockClusterInfo, .{ &server, io });
+    defer server_future.cancel(io) catch {};
+
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{port});
+    defer allocator.free(url);
+
+    var client = try klient.proxy_fallback.connectWithFallback(
+        allocator,
+        io,
+        url,
+        "dropped-on-plaintext-http",
+        "kube-system",
+    );
+    defer client.deinit();
+
+    try std.testing.expectEqualStrings(url, client.api_server);
+    try std.testing.expect(client.token == null);
+    try std.testing.expectEqualStrings("kube-system", client.namespace);
+
+    const info = try client.getClusterInfo();
+    defer info.deinit(allocator);
+    try std.testing.expectEqualStrings("v1.37.0", info.k8s_version);
+    try std.testing.expectEqual(@as(?u32, 0), info.node_count);
+
+    try server_future.await(io);
+}
